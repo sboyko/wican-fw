@@ -31,11 +31,11 @@
 #define WEBSOCKET_TCP_DEFAULT_PORT      (80)
 #define WEBSOCKET_SSL_DEFAULT_PORT      (443)
 #define WEBSOCKET_BUFFER_SIZE_BYTE      (1024)
-#define WEBSOCKET_RECONNECT_TIMEOUT_MS  (5*1000)
+#define WEBSOCKET_RECONNECT_TIMEOUT_MS  (2*1000)
 #define WEBSOCKET_TASK_PRIORITY         (5)
 #define WEBSOCKET_TASK_STACK            (4*1024)
-#define WEBSOCKET_NETWORK_TIMEOUT_MS    (10*1000)
-#define WEBSOCKET_PING_INTERVAL_SEC     (10)
+#define WEBSOCKET_NETWORK_TIMEOUT_MS    (5*1000)
+#define WEBSOCKET_PING_INTERVAL_SEC     (15)
 #define WEBSOCKET_EVENT_QUEUE_SIZE      (1)
 #define WEBSOCKET_PINGPONG_TIMEOUT_SEC  (30)
 #define WEBSOCKET_KEEP_ALIVE_IDLE       (5)
@@ -551,16 +551,15 @@ static esp_err_t esp_websocket_client_recv(esp_websocket_client_handle_t client)
             return ESP_OK;
         }
 
-        //xSemaphoreGiveRecursive(client->lock);
+        xSemaphoreGiveRecursive(client->lock);
 
         esp_websocket_client_dispatch_event(client, WEBSOCKET_EVENT_DATA, client->rx_buffer, rlen);
-
-        // if (xSemaphoreTakeRecursive(client->lock, portMAX_DELAY) != pdPASS) {
-        //     ESP_LOGE(TAG, "Failed to lock ws-client tasks, exiting the task...");
-        //     return ESP_FAIL;
-        // }
-
         client->payload_offset += rlen;
+
+        if (xSemaphoreTakeRecursive(client->lock, portMAX_DELAY) != pdPASS) {
+            ESP_LOGE(TAG, "Failed to acquire client lock, canceling recv()");
+            return ESP_FAIL;
+        }
     } while (client->payload_offset < client->payload_len);
 
     // if a PING message received -> send out the PONG, this will not work for PING messages with payload longer than buffer len
@@ -606,20 +605,15 @@ static void esp_websocket_client_task(void *pv)
     int read_select = 0;
     while (client->run) {
         if (client->ready_to_send) {
-            vTaskDelay(pdMS_TO_TICKS(2));
+            vTaskDelay(pdMS_TO_TICKS(1));
         }
         if (xSemaphoreTakeRecursive(client->lock, lock_timeout) != pdPASS) {
-            ESP_LOGE(TAG, "Failed to lock ws-client tasks, exiting the task...");
+            ESP_LOGE(TAG, "Failed to acquire client lock, exiting the task...");
             break;
         }
-        
+
         switch ((int)client->state) {
             case WEBSOCKET_STATE_INIT:
-                // if (client->transport == NULL) {
-                //     ESP_LOGE(TAG, "There are no transport");
-                //     client->run = false;
-                //     break;
-                // }
                 if (esp_transport_connect(client->transport,
                                           client->config->host,
                                           client->config->port,
@@ -634,6 +628,12 @@ static void esp_websocket_client_task(void *pv)
                 client->wait_for_pong_resp = false;
                 client->ping_tick_ms = _tick_get_ms();
                 esp_websocket_client_dispatch_event(client, WEBSOCKET_EVENT_CONNECTED, NULL, 0);
+
+                int sock = esp_transport_get_socket(client->transport);
+                if (sock >= 0) {
+                    int nodelay = 1;
+                    setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+                }
 
                 break;
             case WEBSOCKET_STATE_CONNECTED:
@@ -870,7 +870,7 @@ static int esp_websocket_client_send_with_opcode(esp_websocket_client_handle_t c
 repeat_send:
     client->ready_to_send = true;
     if (xSemaphoreTakeRecursive(client->lock, timeout) != pdPASS) {
-        ESP_LOGE(TAG, "Could not lock ws-client within %d timeout", (int) timeout);
+        ESP_LOGE(TAG, "Failed to acquire client lock within %d ms", (int) timeout);
         client->ready_to_send = false;
         return ESP_FAIL;
     }
@@ -881,10 +881,6 @@ repeat_send:
         goto unlock_and_return;
     }
 
-    // if (client->transport == NULL) {
-    //     ESP_LOGE(TAG, "Invalid transport");
-    //     goto unlock_and_return;
-    // }
     uint32_t current_opcode = opcode;
     while (widx < len || current_opcode) {  // allow for sending "current_opcode" only message with len==0
         if (need_write > client->buffer_size) {

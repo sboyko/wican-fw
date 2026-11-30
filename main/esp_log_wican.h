@@ -10,11 +10,11 @@ Disable the Hardware Console Output
  menuconfig -> Boot ROM behavior = Permanently silent (The rom log behavior can only be changed for once, specific eFuse bit(s) will be burned at app boot stage.)
 */
 
-// Note: don't forget to turn off 'configUSE_TRACE_FACILITY' (Enables additional structure members and functions to assist with execution visualization and tracing)
+// Note: 'configUSE_TRACE_FACILITY' turn on for debug purpose (Enables additional structure members and functions to assist with execution visualization and tracing)
 //  menuconfig -> Component config -> FreeRTOS -> Kernel -> configUSE_TRACE_FACILITY (checkbox)
 
 /**
- * Для Release-версии нужно:
+ * Для Release-версии можно, если не хватает размера Flash:
  * 
  * - включить (CONFIG_COMPILER_OPTIMIZATION_CHECKS_SILENT=y)
  *   удаляет текстовые строки сообщений об ошибках из внутренних макросов проверки ошибок ESP-IDF (таких как ESP_RETURN_ON_ERROR, 

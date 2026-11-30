@@ -53,7 +53,6 @@ static TimerHandle_t xCAN_EN_Timer;
 //static uint8_t silent = 0;
 //static uint8_t auto_retransmit = 0;
 static uint8_t datarate = CAN_500K;
-//static uint8_t bus_state = OFF_BUS;
 //static uint32_t mask = 0xFFFFFFFF;
 //static uint32_t filter = 0;
 static can_cfg_t can_cfg;
@@ -72,42 +71,34 @@ static const twai_general_config_t g_config_silent = TWAI_GENERAL_CONFIG_DEFAULT
 static twai_filter_config_t f_config = TWAI_FILTER_CONFIG_ACCEPT_ALL();
 
 //block tx/rx
-void can_block(void)
+static void can_block()
 {
-	xEventGroupClearBits(s_can_event_group, CAN_ENABLE_BIT);
-
-	if( xTimerIsTimerActive( xCAN_EN_Timer ) != pdFALSE )
-	{
-		xTimerReset( xCAN_EN_Timer, 0 );
+	if (xTimerIsTimerActive(xCAN_EN_Timer) != pdFALSE) {
+		xTimerReset(xCAN_EN_Timer, 0);
 		xTimerStop(xCAN_EN_Timer, 0);
 	}
-	vTaskDelay(pdMS_TO_TICKS(1));//wait for rx to finish
+
+	xEventGroupClearBits(s_can_event_group, CAN_ENABLE_BIT);
+
+	vTaskDelay(pdMS_TO_TICKS(10)); // wait for rx to finish
 }
+
 //unblock tx/rx
-void can_unblock(void)
+static void can_unblock()
 {
-	if(can_cfg.bus_state == ON_BUS)
-	{
-		return;
-	}
-
-	if( xTimerIsTimerActive( xCAN_EN_Timer ) == pdFALSE )
-	{
-		xTimerStart( xCAN_EN_Timer, 0 );
-	}
-	else
-	{
-		xTimerReset( xCAN_EN_Timer, 0 );
+	if (xTimerIsTimerActive(xCAN_EN_Timer) == pdFALSE) {
+		xTimerStart(xCAN_EN_Timer, 0);
+	} else {
+		xTimerReset(xCAN_EN_Timer, 0);
 	}
 }
-
 
 void can_enable(void)
 {
-	if(can_cfg.bus_state == ON_BUS)
-	{
+	if (can_cfg.bus_state == ON_BUS) {
 		return;
 	}
+
 	gpio_set_level(CAN_STDBY_GPIO_NUM, 0);
 	twai_timing_config_t *t_config;
 	t_config = (twai_timing_config_t *)&twai_timing_config[datarate];
@@ -131,18 +122,21 @@ void can_enable(void)
 
 	ESP_ERROR_CHECK(twai_start());
 	twai_clear_receive_queue();
+
 	can_unblock();
 	can_cfg.bus_state = ON_BUS;
 }
 
 void can_disable(void)
 {
-	if(can_cfg.bus_state == OFF_BUS)
-	{
+	if (can_cfg.bus_state == OFF_BUS) {
 		return;
 	}
-	gpio_set_level(CAN_STDBY_GPIO_NUM, 1);
+
+	can_cfg.bus_state = OFF_BUS;
 	can_block();
+
+	gpio_set_level(CAN_STDBY_GPIO_NUM, 1);
 	esp_err_t resultCode = twai_stop();
 	if (resultCode != ESP_OK) {
 		ESP_LOGE(TAG, "twai_stop error: %d", resultCode);
@@ -151,7 +145,6 @@ void can_disable(void)
 	if (resultCode != ESP_OK) {
 		ESP_LOGE(TAG, "twai_driver_uninstall error: %d", resultCode);
 	}
-	can_cfg.bus_state = OFF_BUS;
 }
 
 void can_set_silent(uint8_t flag)
@@ -365,9 +358,10 @@ esp_err_t can_send(twai_message_t *message, TickType_t ticks_to_wait)
 	else return ESP_ERR_INVALID_STATE;
 }
 
-bool can_is_enabled(void)
+bool can_is_enabled()
 {
-	return can_cfg.bus_state == ON_BUS;
-//	EventBits_t uxBits = xEventGroupGetBits(s_can_event_group);
-//	return (uxBits & CAN_ENABLE_BIT);
+	if (xEventGroupGetBits(s_can_event_group) & CAN_ENABLE_BIT) {
+		return can_cfg.bus_state == ON_BUS;
+	}
+	return false;
 }

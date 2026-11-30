@@ -49,7 +49,7 @@ void wican_debug_mem_usage(
 		uxTaskGetSystemState(task_status_array, task_count, NULL);
 
 		for (int i = 0; i < task_count; ++i) {
-			snprintf(buff, sizeof(buff), "Dbg:task=%s|state=%d|prio=%2d|mark=%d\r",
+			snprintf(buff, sizeof(buff), "Dbg:task=%s|state=%d|prio=%d|mark=%d\r",
 				task_status_array[i].pcTaskName,
 				task_status_array[i].eCurrentState,
 				task_status_array[i].uxCurrentPriority,
@@ -65,7 +65,7 @@ void wican_debug_mem_usage(
 	multi_heap_info_t info = {0};
 	heap_caps_get_info(&info, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT); // internal RAM, memory capable to store data or to create new task
 
-	snprintf(buff, sizeof(buff), "Dbg:m_free=%d|m_alloc=%d|largest_free=%2d|min_free=%d|alloc_bl=%d|free_bl=%d\r",
+	snprintf(buff, sizeof(buff), "Dbg:m_free=%d|m_alloc=%d|largest_free=%d|min_free=%d|alloc_bl=%d|free_bl=%d\r",
 		info.total_free_bytes, info.total_allocated_bytes, info.largest_free_block, info.minimum_free_bytes,
 		info.allocated_blocks, info.free_blocks
 	);

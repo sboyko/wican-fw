@@ -697,7 +697,6 @@ static void gatts_profile_event_handler(esp_gatts_cb_event_t event,
 			//
             ESP_LOGW(TAG, "ESP_GATTS_DISCONNECT_EVT, disconnect reason 0x%x", param->disconnect.reason);
 
-			clear_perm_commands(true);
             //is_connected = false;
 			xEventGroupClearBits(s_ble_event_group, BLE_CONNECTED_BIT);
 			xEventGroupClearBits(s_ble_event_group, BLE_CONGEST_BIT);

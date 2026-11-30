@@ -715,7 +715,6 @@ static char* elm327_set_protocol(const char* command_str)
 	elm327_config.terminal_resistor = terminalR;
 
 	can_disable();
-	vTaskDelay(pdMS_TO_TICKS(15));
 
 	can_set_bitrate(elm327_config.bitrate_index);
 	if (can_terminalR_gpio != GPIO_NUM_NC) {
@@ -729,7 +728,6 @@ static char* elm327_set_protocol(const char* command_str)
 	can_set_silent(0);
 
 	can_enable();
-	vTaskDelay(pdMS_TO_TICKS(15));
 
 	return (char*)ok_str;
 }
@@ -1749,7 +1747,7 @@ static char* elm327_perm_send(const char* command_str)
 	ESP_LOGI(TAG, "add permanent command at index = %d , delay = %d ms", elm327_config.perm_cmd_count, elm327_config.perm_cmd_delay);
 
 	const int offset = elm327_config.perm_cmd_count * CMD_LENGTH;
-	strncpy(elm327_config.perm_cmd_list + offset, command_str + 3, MIN(CMD_LENGTH, strlen(command_str + 3))); // considers length of 'prs'
+	memcpy(elm327_config.perm_cmd_list + offset, command_str + 3, MIN(CMD_LENGTH, strlen(command_str + 3))); // considers length of 'prs'
 	elm327_config.perm_cmd_count += 1;
 
 	return ""; // skip reply
@@ -1901,7 +1899,7 @@ void elm327_process_cmd(const uint8_t *buf, const uint8_t len, QueueHandle_t *q,
 	// Because the cmd_buffer and cmd_len are static they keep their value
 	// across multiple calls. So if a buf is an incomplete command the next
 	// call will keep add to the cmd_buffer until the ending CR is found.
-	static char cmd_buffer[KWP_COMMAND_LENGHT * 2 + 5]; // maximum KWP message (2 hex digits for each byte) + 'kwp' prefix + '\r'
+	static char cmd_buffer[KWP_COMMAND_LENGHT * 2 + 5] = {0}; // maximum KWP message (2 hex digits for each byte) + 'kwp' prefix + '\r'
 	static uint16_t cmd_buffer_len = 0;
 	char cmd_response[KWP_COMMAND_LENGHT];
 

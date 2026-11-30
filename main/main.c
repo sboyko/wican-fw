@@ -163,14 +163,14 @@ bool host_tx_task(const char* str, uint32_t len, QueueHandle_t *q)
 	const int totalLength = (len == 0 ? strlen(str) : len);
 	int offset = 0;
 
-	if (!hasHostTxConnection()) { // addition guard
-		return false;
-	}
-
 	while (offset < totalLength) {
+		if (!hasHostTxConnection()) { // addition guard
+			return false;
+		}
+		
 		xsend_buffer.usLen = MIN(totalLength - offset, sizeof(xsend_buffer.ucElement));
 		memcpy(xsend_buffer.ucElement, str + offset, xsend_buffer.usLen);
-		if (xQueueSend( *q, &xsend_buffer, RESPONSE_TICKS ) != pdTRUE) {
+		if (xQueueSend( *q, &xsend_buffer, pdMS_TO_TICKS(100) ) != pdTRUE) {
 			ESP_LOGE(TAG, "xQueueSend() fails");
 			return false;
 		}
@@ -587,6 +587,7 @@ void notify_recv_status()
 // API (declared in types.h)
 void notify_connection_closed(const dev_channel_t channel)
 {
+	clear_perm_commands(true);
 	setHostTxQueue(NULL);
 	gpio_set_level(PRGEN_GPIO_NUM, 1); // PRGEN 'off'
 }
@@ -825,7 +826,7 @@ void app_main(void)
 	xTaskCreate(host_rx_task, "host_rx_task", 1024*4, NULL, 5, NULL);
 	xTaskCreate(can_rx_task, "can_rx_task", 1024*3, NULL, 5, NULL);
 	xTaskCreate(nmea_rx_task, "nmea_rx_task", 1024*3, NULL, 5, NULL);
-	xTaskCreate(ping_pong_task, "ping_pong_task", 1024*1, NULL, 5, NULL);
+	xTaskCreate(ping_pong_task, "ping_pong_task", 1024*2, NULL, 5, NULL);
 
 	// temporary disable due to conflict with setup_uart_usb(..) in 'wc_uart.c'
 	/*

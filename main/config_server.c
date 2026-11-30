@@ -90,7 +90,7 @@ const char device_config_default[] = "{\
 \"mqtt_tx_topic\":\"wican/%s/can/tx\",\
 \"mqtt_rx_topic\":\"wican/%s/can/rx\",\
 \"mqtt_status_topic\":\"wican/%s/can/status\",\
-\"the_end\":\"22\"\
+\"the_end\":\"11\"\
 }";
 static device_config_t device_config;
 TimerHandle_t xrestartTimer;
@@ -1179,7 +1179,7 @@ static void config_server_load_cfg(char *cfg)
 
 	//*****
 	key = cJSON_GetObjectItem(root, "the_end");
-	if(key == 0 || strlen(key->valuestring) < 2 || memcmp(key->valuestring, "22", 2) != 0) {
+	if(key == 0 || strlen(key->valuestring) < 2 || memcmp(key->valuestring, "11", 2) != 0) {
 		goto config_error;
 	}
 
@@ -1417,63 +1417,37 @@ static httpd_handle_t config_httpd_start()
 
 static void ws_tx_task(void *pvParameters)
 {
-	static const int BUFFER_SIZE = 1024;
-	char* ws_data = malloc(BUFFER_SIZE); // no need to clear since task runs forever
+	const static int TCP_BUF_SIZE = 1380; // 1380 байт из-за хедеров (или 1380 для wss:// и 1420 для ws://)
+	char* ws_data = malloc(TCP_BUF_SIZE); // no need to clear since task runs forever
 
 	xdev_buffer tx_buffer;
 	httpd_ws_frame_t ws_pkt = {
 		.type = HTTPD_WS_TYPE_TEXT,
 	};
 
-	static const uint64_t MAX_NON_DELAY_PERIOD_MS = (CONFIG_ESP_TASK_WDT_TIMEOUT_S * 1000) / 4;
-	uint64_t next_delay_ms = _tick_get_ms() + MAX_NON_DELAY_PERIOD_MS;
-	int bytes_after_delay = 0;
-
 	while(1)
 	{
-		if (xQueueReceive(*xTX_Queue, &tx_buffer, pdMS_TO_TICKS(10)) != pdTRUE) {
-			next_delay_ms = _tick_get_ms() + MAX_NON_DELAY_PERIOD_MS;
+		if (xQueueReceive(*xTX_Queue, &tx_buffer, portMAX_DELAY) != pdTRUE) {
 			continue;
 		}
 
-		if (config_server_get_wifi_connected() && ws_client && ws_authenticated) {
+		if (config_server_get_wifi_connected() && ws_authenticated) {
 			int offset = 0;
 			while (true) {
 				memcpy(ws_data + offset, tx_buffer.ucElement, tx_buffer.usLen);
 				offset += tx_buffer.usLen;
 
-				if (offset + sizeof(tx_buffer.ucElement) / 4 > BUFFER_SIZE) {
-					break;
+				if (offset + sizeof(tx_buffer.ucElement) <= TCP_BUF_SIZE
+					&& xQueueReceive(*xTX_Queue, &tx_buffer, pdMS_TO_TICKS(3)) == pdTRUE
+					) {
+					continue;
 				}
-
-				if (xQueuePeek(*xTX_Queue, &tx_buffer, pdMS_TO_TICKS(4))
-						&& offset + tx_buffer.usLen <= BUFFER_SIZE) {
-					if (xQueueReceive(*xTX_Queue, &tx_buffer, 0) != pdTRUE) {
-						ESP_LOGE(TAG, "xQueueReceive() fails");
-						assert(false);
-					}
-				} else {
-					break;
-				}
+				break;
 			}
 
-			const int sentBytes = esp_websocket_client_send(ws_client, ws_data, offset, pdMS_TO_TICKS(50));
+			const int sentBytes = esp_websocket_client_send(ws_client, ws_data, offset, pdMS_TO_TICKS(100));
 			if (sentBytes < 0) {
 				ESP_LOGE(TAG, "esp_websocket_client_send() fails");
-				assert(false);
-			} else {
-				//ESP_LOGI(TAG, "Send=%.*s", offset, ws_data);
-				//ESP_LOGW(TAG, "Remains %d of %d bytes", (offset - sentBytes), offset);
-				bytes_after_delay += sentBytes;
-			}
-
-			// prevents 'task_wdt: Task watchdog got triggered. The following tasks did not reset the watchdog in time' problem
-			if(_tick_get_ms() > next_delay_ms) {
-				vTaskDelay(pdMS_TO_TICKS(1));
-				next_delay_ms = _tick_get_ms() + MAX_NON_DELAY_PERIOD_MS;
-
-				ESP_LOGW(TAG, "Sleep 1 ms , bytes_after_delay = %d", bytes_after_delay);
-				bytes_after_delay = 0;
 			}
 		}
 		
@@ -1706,18 +1680,21 @@ static bool ws_server_authenticate(esp_websocket_client_handle_t client, const c
 
 static void websocket_event_handler(void *handler_args, esp_event_base_t base, int32_t event_id, void *event_data)
 {
+	static xdev_buffer rx_buffer;
+	rx_buffer.dev_channel = DEV_WIFI_WS;
+
     esp_websocket_event_data_t *data = (esp_websocket_event_data_t *)event_data;
     switch (event_id) {
     case WEBSOCKET_EVENT_CONNECTED:
         ESP_LOGI(TAG, "WEBSOCKET_EVENT_CONNECTED");
-		ws_authenticated = false;
-		ws_connected = true;
+        ws_authenticated = false;
+        ws_connected = true;
         break;
     case WEBSOCKET_EVENT_DISCONNECTED:
         ESP_LOGW(TAG, "WEBSOCKET_EVENT_DISCONNECTED");
-		ws_authenticated = false;
-		ws_connected = false;
-		clear_perm_commands(true);
+        ws_authenticated = false;
+        ws_connected = false;
+        notify_connection_closed(DEV_WIFI_WS);
         break;
     case WEBSOCKET_EVENT_DATA:
 		if (data->op_code == WS_TRANSPORT_OPCODES_PING) {
@@ -1730,7 +1707,7 @@ static void websocket_event_handler(void *handler_args, esp_event_base_t base, i
 			ESP_LOGI(TAG, "Received close frame");
 			ws_authenticated = false;
 			ws_connected = false;
-			clear_perm_commands(true);
+			notify_connection_closed(DEV_WIFI_WS);
 			break; // will be handled by websocket_client implementation
 		}
 		
@@ -1745,18 +1722,16 @@ static void websocket_event_handler(void *handler_args, esp_event_base_t base, i
 
 				ws_authenticated = ws_server_authenticate(data->client, data->data_ptr, data->data_len);
 			} else {
-				static xdev_buffer rx_buffer;
-				rx_buffer.dev_channel = DEV_WIFI_WS;
-
 				const int totalLength = data->data_len;
 				int offset = 0;
 
-				while (offset < totalLength) {
+				while (offset < totalLength
+						&& config_server_get_wifi_connected() && ws_authenticated
+						) {
 					rx_buffer.usLen = MIN(totalLength - offset, sizeof(rx_buffer.ucElement));
 					memcpy(rx_buffer.ucElement, data->data_ptr + offset, rx_buffer.usLen);
-					if (xQueueSend( *xRX_Queue, &rx_buffer, portMAX_DELAY ) != pdTRUE) {
+					if (xQueueSend( *xRX_Queue, &rx_buffer, pdMS_TO_TICKS(2000) ) != pdTRUE) {
 						ESP_LOGE(TAG, "xQueueSend() fails");
-						assert(false);
 						break;
 					}
 					offset += rx_buffer.usLen;
@@ -1835,16 +1810,23 @@ wait_wifi_station:
 		goto wait_wifi_station;
 	}
 
-	context.websocket_cfg->uri = context.ws_addr;
-	context.websocket_cfg->keep_alive_enable = true;
-	context.websocket_cfg->keep_alive_idle = 15;
-	context.websocket_cfg->keep_alive_interval = 15;
-	context.websocket_cfg->keep_alive_count = 5;
+	const bool use_ssl = (strncmp(context.ws_addr, "wss", 3) == 0);
 
-	if (strncmp(context.ws_addr, "wss", 3) == 0) {
+	context.websocket_cfg->uri = context.ws_addr;
+	// Буферы и память
+	context.websocket_cfg->buffer_size = 1424; // Вмещает склеенный пакет 1380 + заголовки для ws:// и wss://
+	context.websocket_cfg->task_stack = 1024*4;
+	context.websocket_cfg->task_prio = 6;
+
+	// --- Настройка TCP Keep-Alive ---
+	context.websocket_cfg->keep_alive_enable = true;
+	context.websocket_cfg->keep_alive_idle = 5;     // (сек) Время тишины, после которого начинается проверка
+	context.websocket_cfg->keep_alive_interval = 2; // (сек) Интервал между проверочными пакетами, если нет ответа
+	context.websocket_cfg->keep_alive_count = 3;    // Количество проверок до признания соединения мертвым
+	
+	if (use_ssl) {
 		context.websocket_cfg->cert_pem = certAbitCA;
 		context.websocket_cfg->skip_cert_common_name_check = true; // mandatory for 'wss:'
-		context.websocket_cfg->buffer_size = 2048; // better to use for 'wss:'
 	}
 
 	ws_authenticated = false;

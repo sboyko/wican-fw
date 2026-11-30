@@ -327,7 +327,7 @@ accept_socket:
 			setsockopt(sock, SOL_SOCKET, SO_KEEPALIVE, &keepAlive, sizeof(keepAlive));
 		    int keepIdle = 5; // Start checking the liveness after 5 seconds of silence
 			setsockopt(sock, IPPROTO_TCP, TCP_KEEPIDLE, &keepIdle, sizeof(keepIdle));
-		    int keepInterval = 5; // Repeat checking the liveness every 5 sec
+		    int keepInterval = 2; // Repeat checking the liveness every 2 sec
 			setsockopt(sock, IPPROTO_TCP, TCP_KEEPINTVL, &keepInterval, sizeof(keepInterval));
 		    int keepCount = 3; // Terminate TCP connection after 3 failed checks
 			setsockopt(sock, IPPROTO_TCP, TCP_KEEPCNT, &keepCount, sizeof(keepCount));

@@ -693,12 +693,12 @@ static void mqtt_load_filter(void)
             cJSON_IsNumber(start_bit) && cJSON_IsNumber(bit_length) && cJSON_IsString(expression) && cJSON_IsNumber(cycle)) 
         {
             mqtt_canflt_values[i].can_id = (uint32_t)can_id->valuedouble;
-            strncpy(mqtt_canflt_values[i].name, name->valuestring, sizeof(mqtt_canflt_values[i].name));
+            snprintf(mqtt_canflt_values[i].name, sizeof(mqtt_canflt_values[i].name), "%s", name->valuestring);
             mqtt_canflt_values[i].pid = (int32_t)pid->valuedouble;  // Set 'pid' field
             mqtt_canflt_values[i].pidi = (int32_t)pidi->valuedouble;
             mqtt_canflt_values[i].start_bit = (uint32_t)start_bit->valuedouble;
             mqtt_canflt_values[i].bit_length = (uint32_t)bit_length->valuedouble;
-            strncpy(mqtt_canflt_values[i].expression, expression->valuestring, sizeof(mqtt_canflt_values[i].expression));
+            snprintf(mqtt_canflt_values[i].expression, sizeof(mqtt_canflt_values[i].expression), "%s", expression->valuestring);
             mqtt_canflt_values[i].cycle = (uint32_t)cycle->valuedouble;
             mqtt_canflt_values[i].logtime = 0;
 
