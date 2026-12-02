@@ -19,6 +19,7 @@
  */
 #include <freertos/FreeRTOS.h>
 #include <driver/twai.h>
+#include <driver/ledc.h>
 #include <esp_mac.h>
 #include <esp_ota_ops.h>
 #include <esp_wifi.h>
@@ -56,10 +57,11 @@
 #define CAN_TRES_GPIO_NUM      8  // (Выход/CAN_TRES)  Установка '0' подключает терминальный резистор CAN. Установка '1' отключает терминальный резистор CAN (состояние по-умолчанию).
 #define WIC_RX_LED_GPIO_NUM    9  // (Выход/nBOOT_ESP)  Установка '0' включает светодиод VD8 зеленого цвета. Установка '1' - выключает светодиод.
 #define GPS_POWER_GPIO_NUM     10 // (Выход/EN_VGPS)  Установка '1' включает питание приемника GPS (~ +3,3В). Установка '0' выключает питание GPS (состояние по-умолчанию).
+#define WIC_POWER_LED_GPIO_NUM 19 // (Выход/LPWR)  Установка '1' включает светодиод VD10 зеленого цвета. Установка '0' - выключает светодиод.
 
 
-
-#define GPIO_OUTPUT_PIN_SEL  ((1ULL<<CAN_TRES_GPIO_NUM) | (1ULL<<WIC_RX_LED_GPIO_NUM) | (1ULL<<WIC_TX_LED_GPIO_NUM) | (1ULL<<CAN_STDBY_GPIO_NUM) | (1ULL<<GPS_POWER_GPIO_NUM) | (1ULL<<PRGEN_GPIO_NUM))
+#define GPIO_OUTPUT_PIN_SEL    ( (1ULL<<CAN_TRES_GPIO_NUM) | (1ULL<<WIC_TX_LED_GPIO_NUM) | (1ULL<<CAN_STDBY_GPIO_NUM) | (1ULL<<GPS_POWER_GPIO_NUM) | (1ULL<<PRGEN_GPIO_NUM) )
+#define GPIO_OUTPUT_OD_PIN_SEL ( (1ULL<<WIC_RX_LED_GPIO_NUM) | (1ULL<<WIC_POWER_LED_GPIO_NUM) )
 
 static QueueHandle_t xMsg_Tx_Queue, xmsg_ws_tx_queue, xmsg_ble_tx_queue, xmsg_uart_tx_queue, xmsg_kline_tx_queue;
 static QueueHandle_t xMsg_Rx_Queue, xmsg_mqtt_rx_queue, xmsg_kline_rx_queue;
@@ -476,14 +478,9 @@ $PMTK314,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0\
 	}
 }
 
-#define STEP_DELAY_MS  (20) // so ANIMATION_TIME_MS is 2000
-
-/* LED
-#include <driver/ledc.h>
-
 // Используем аппаратный ШИМ (LEDC) в ESP32-C3
-#define TOTAL_STEPS    (100)
-#define STEP_DELAY_MS  (20) // so ANIMATION_TIME_MS is 2000
+#define TOTAL_STEPS    (75)
+#define STEP_DELAY_MS  (20) // so ANIMATION_TIME_MS is 75*20 = 1500 ms
 
 // Функция расчета ШИМ на основе кубического полинома (CIE 1931)
 // @param step Текущий шаг от 0 до TOTAL_STEPS
@@ -502,12 +499,10 @@ uint32_t calculate_log_duty(int step)
 
     return result < 2 ? 2 : result; // WiCAN specific: не гасим в 0
 }
-*/
 
 static void ping_pong_task(void *pvParameters)
 {
-	/* LED
-	static const int LED_GPIO = WIC_TX_LED_GPIO_NUM; // GPIO пин светодиода
+	static const int LED_GPIO = WIC_POWER_LED_GPIO_NUM; // GPIO пин светодиода
 	static const int LEDC_MODE = LEDC_LOW_SPEED_MODE;
 	static const int LEDC_CHANNEL = LEDC_CHANNEL_0;
 	static const int LEDC_TIMER = LEDC_TIMER_0;
@@ -536,16 +531,14 @@ static void ping_pong_task(void *pvParameters)
     };
     ESP_ERROR_CHECK(ledc_channel_config(&ledc_channel));
 
-	int step = 0;
+	int step = TOTAL_STEPS - (TOTAL_STEPS / 10);
 	bool isFlareNotFade = true;
-	*/
 
 	TickType_t prevWakeup = 0;
 	while(true)
 	{
 		vTaskDelayUntil(&prevWakeup, pdMS_TO_TICKS(STEP_DELAY_MS));
 
-		/* LED
 		ledc_set_duty(LEDC_MODE, LEDC_CHANNEL, calculate_log_duty(step));
 		ledc_update_duty(LEDC_MODE, LEDC_CHANNEL);
 		
@@ -553,7 +546,6 @@ static void ping_pong_task(void *pvParameters)
 		if (step >= TOTAL_STEPS || step <= 0) {
 			isFlareNotFade = !isFlareNotFade;
 		}
-		*/
 
 		set_wic_tx_led(false);
 		set_wic_rx_led(false);
@@ -633,23 +625,22 @@ void app_main(void)
 	ESP_ERROR_CHECK(esp_netif_init());
 	ESP_ERROR_CHECK(esp_event_loop_create_default());
 
-	gpio_config_t io_conf = {};
-	//disable interrupt
-	io_conf.intr_type = GPIO_INTR_DISABLE;
-	//set as output mode
-	io_conf.mode = GPIO_MODE_OUTPUT;
-	//bit mask of the pins that you want to set,e.g.GPIO18/19
-	io_conf.pin_bit_mask = GPIO_OUTPUT_PIN_SEL;
-	//disable pull-down mode
-	io_conf.pull_down_en = 0;
-	//disable pull-up mode
-	io_conf.pull_up_en = 0;
-	//configure GPIO with the given settings
-	gpio_config(&io_conf);
+	gpio_config_t io_output = {
+		.mode = GPIO_MODE_OUTPUT, //set as output mode
+		.pin_bit_mask = GPIO_OUTPUT_PIN_SEL, //bit mask of the pins to set
+	};
+	gpio_config(&io_output); //configure GPIO with the given settings
+
+	gpio_config_t io_output_od = {
+		.mode = GPIO_MODE_OUTPUT_OD, //set as output only with open-drain mode
+		.pin_bit_mask = GPIO_OUTPUT_OD_PIN_SEL, //bit mask of the pins to set
+	};
+	gpio_config(&io_output_od); //configure GPIO with the given settings
 
 	gpio_set_level(WIC_TX_LED_GPIO_NUM, 0); // WiCAN TX led 'off'
-	gpio_set_level(CAN_TRES_GPIO_NUM, 1); // CAN TR 'off'
 	gpio_set_level(WIC_RX_LED_GPIO_NUM, 1); // WiCAN RX led 'off'
+	gpio_set_level(WIC_POWER_LED_GPIO_NUM, 1); // WiCAN Power led 'on'
+	gpio_set_level(CAN_TRES_GPIO_NUM, 1); // CAN TR 'off'
 	gpio_set_level(GPS_POWER_GPIO_NUM, 0); // GPS power 'off'
 	gpio_set_level(PRGEN_GPIO_NUM, 1); // PRGEN 'off'
 
