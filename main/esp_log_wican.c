@@ -3,6 +3,11 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <mbedtls/error.h>
+#include <esp_partition.h>
+#include <esp_core_dump.h>
+
+#include "types.h"
+#include "wican_settings.h"
 
 
 /**
@@ -37,8 +42,7 @@ void wican_debug_mem_usage(
 	bool (*send_to_host)(const char*, uint32_t, QueueHandle_t *q),
 	QueueHandle_t *q
 ) {
-
-	char buff[140];
+	char buff[120];
 
 #if ( CONFIG_FREERTOS_USE_TRACE_FACILITY == 1 )
 	// Get the number of tasks
@@ -49,7 +53,7 @@ void wican_debug_mem_usage(
 		uxTaskGetSystemState(task_status_array, task_count, NULL);
 
 		for (int i = 0; i < task_count; ++i) {
-			snprintf(buff, sizeof(buff), "Dbg:task=%s|state=%d|prio=%d|mark=%d\r",
+			snprintf(buff, sizeof(buff), "Task:%s|state=%d|prio=%d|mark=%d\r",
 				task_status_array[i].pcTaskName,
 				task_status_array[i].eCurrentState,
 				task_status_array[i].uxCurrentPriority,
@@ -65,16 +69,115 @@ void wican_debug_mem_usage(
 	multi_heap_info_t info = {0};
 	heap_caps_get_info(&info, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT); // internal RAM, memory capable to store data or to create new task
 
-	snprintf(buff, sizeof(buff), "Dbg:m_free=%d|m_alloc=%d|largest_free=%d|min_free=%d|alloc_bl=%d|free_bl=%d\r",
-		info.total_free_bytes, info.total_allocated_bytes, info.largest_free_block, info.minimum_free_bytes,
+	snprintf(buff, sizeof(buff), "Memory:alloc=%d|free=%d|largest=%d|min=%d|bl_alloc=%d|bl_free=%d\r",
+		info.total_allocated_bytes, info.total_free_bytes, info.largest_free_block, info.minimum_free_bytes,
 		info.allocated_blocks, info.free_blocks
 	);
 	send_to_host(buff, 0, q);
 
-
-	snprintf(buff, sizeof(buff), "Dbg:heap_integrity=%s\r",
+	snprintf(buff, sizeof(buff), "Heap:integrity=%s\r",
 		(heap_caps_check_integrity_all(false) ? "Good" : "Broken")
 	);
 	send_to_host(buff, 0, q);
-
 }
+
+void wican_debug_core_dump(
+	bool (*send_to_host)(const char*, uint32_t, QueueHandle_t *q),
+	QueueHandle_t *q
+) {
+	size_t addr = 0;
+	size_t size = 0;
+
+	// Checks whether the device was dropped prior to the current boot
+	esp_err_t err = esp_core_dump_image_get(&addr, &size);
+	if (err != ESP_OK) {
+		return; // no core dump
+	}
+
+	ESP_LOGW("COREDUMP", "Core Dump Found! Address: 0x%x, size: %u bytes", addr, size);
+
+	// Locate 'coredump' section in the Flash memory so it can be read in chunks
+	const esp_partition_t *pt = esp_partition_find_first(
+		ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_COREDUMP, NULL);
+
+	if (pt != NULL) {
+		char chunk[DEV_BUFFER_LENGTH];
+		char chunk_hex[DEV_BUFFER_LENGTH*2];
+
+		for (size_t offset = 0; offset < size; offset += sizeof(chunk)) {
+			const size_t to_read = (size - offset > sizeof(chunk)) ? sizeof(chunk) : (size - offset);
+			
+			if (esp_partition_read(pt, offset, chunk, to_read) == ESP_OK) {
+				int offset = 0;
+				for (int i = 0; i < to_read; i++) {
+					offset += sprintf(chunk_hex + offset, "%02X", chunk[i]);
+				}
+				send_to_host(chunk_hex, to_read*2, q);
+				send_to_host("\r", 0, q);
+			} else {
+				break;
+			}
+		}
+	}
+
+	// Deletes the dump so that it doesn't get processed again
+	esp_core_dump_image_erase();
+}
+
+void wican_debug_log_restart()
+{
+	// Checks whether the previous reboot was caused by a failure
+	const esp_reset_reason_t reason = esp_reset_reason();
+	const bool is_crash = (reason == ESP_RST_PANIC) // Guru Meditation Error (Load access fault, Stack overflow etc.)
+			|| (reason == ESP_RST_INT_WDT)    // Зависание в прерывании (Interrupt Watchdog)
+			|| (reason == ESP_RST_TASK_WDT)   // Зависание задачи (Task Watchdog)
+			|| (reason == ESP_RST_WDT)        // Другой аппаратный Watchdog
+			|| (reason == ESP_RST_BROWNOUT);  // Просадка напряжения питания
+
+	if (is_crash) {
+		ESP_LOGE("CRASH", "Failure detected! Reason: %d, total failures: %d", reason, total_crashes);
+
+		const int32_t total_crashes = settings_get_int(CFG_CRASH_COUNTER);
+		settings_set_int(CFG_CRASH_COUNTER, total_crashes + 1);
+		settings_set_int(CFG_CRASH_REASON, (int32_t)reason);
+	}
+}
+
+static const char* reset_reason_to_str(esp_reset_reason_t reason)
+{
+	switch (reason) {
+		case ESP_RST_UNKNOWN:    return "UNKNOWN";
+		case ESP_RST_POWERON:    return "POWERON";
+		case ESP_RST_EXT:        return "EXT_PIN";
+		case ESP_RST_SW:         return "SW_RESET";
+		case ESP_RST_PANIC:      return "PANIC";
+		case ESP_RST_INT_WDT:    return "INT_WDT";
+		case ESP_RST_TASK_WDT:   return "TASK_WDT";
+		case ESP_RST_WDT:        return "OTHER_WDT";
+		case ESP_RST_DEEPSLEEP:  return "DEEPSLEEP";
+		case ESP_RST_BROWNOUT:   return "BROWNOUT";
+		case ESP_RST_SDIO:       return "SDIO";
+		case ESP_RST_USB:        return "USB";
+		case ESP_RST_JTAG:       return "JTAG";
+		case ESP_RST_EFUSE:      return "EFUSE";
+		case ESP_RST_PWR_GLITCH: return "PWR_GLITCH";
+		case ESP_RST_CPU_LOCKUP: return "CPU_LOCKUP";
+		default:                 return "UNRECOGNIZED";
+	}
+}
+
+void wican_debug_crash(
+	bool (*send_to_host)(const char*, uint32_t, QueueHandle_t *q),
+	QueueHandle_t *q
+) {
+	const int total_crashes = settings_get_int(CFG_CRASH_COUNTER);
+	const esp_reset_reason_t restart_reason = esp_reset_reason();
+	const esp_reset_reason_t last_crash_reason = settings_get_int(CFG_CRASH_REASON);
+
+	char buff[100];
+	snprintf(buff, sizeof(buff), "Crash:total=%d|last=%s|restart=%s\r",
+		total_crashes, reset_reason_to_str(last_crash_reason), reset_reason_to_str(restart_reason)
+	);
+	send_to_host(buff, 0, q);
+}
+

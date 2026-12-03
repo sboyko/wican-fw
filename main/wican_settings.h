@@ -20,6 +20,8 @@ typedef enum {
 	CFG_WIFI_AP_PROTO, // Soft-AP protocol (0=TCP / 1=UDP)
 	CFG_WIFI_AP_PORT, // Soft-AP port (0..65535)
 	CFG_UART_BAUD, // UART USB baudrate
+	CFG_CRASH_COUNTER, // Counts number of real crashes
+	CFG_CRASH_REASON, // Last crash reason
 
 	// Строковые параметры (str)
 	CFG_TEST_CANARY, // Always contains 'canary' value to test NVS encryption via raw flash read

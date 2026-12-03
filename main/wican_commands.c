@@ -118,7 +118,8 @@ static const uint16_t CMD_OTA_START = 30; // in = image_size(uint32_t); "OK" rep
 static const uint16_t CMD_OTA_UPLOAD = 31; // in = data; "OK" reply
 static const uint16_t CMD_OTA_FINISH = 32; // "OK" reply
 
-static const uint16_t CMD_DEBUG = 40; // in = debug_level(uint32_t); 'Dbg:..\r' lines and final "OK" reply
+static const uint16_t CMD_DEBUG_MEMORY = 40; // in = debug_level(uint32_t); 'Dbg:..\r' lines and final "OK" reply
+static const uint16_t CMD_DEBUG_DUMP = 41; // in = debug_level(uint32_t); Core Dump (in ELF format) encoded as '<hexadecimal_encoding>\r' lines and final "OK" reply
 
 static int dispatchSetting(
 	const int command,
@@ -249,7 +250,7 @@ static int dispatchSetting(
 		break; // OK
 	}
 
-	case CMD_DEBUG: {
+	case CMD_DEBUG_MEMORY: {
 		uint32_t level = 0;
 		if (data_len >= sizeof(level)) {
 			memcpy(&level, data, sizeof(level));
@@ -257,6 +258,23 @@ static int dispatchSetting(
 
 		if (level == 1) {
 			wican_debug_mem_usage(send_to_host, q);
+			wican_debug_crash(send_to_host, q);
+		}
+		if (level == 2) {
+			// generate crash
+			abort(); // esp_reset_reason() will return ESP_RST_PANIC
+		}
+		break; // OK
+	}
+
+	case CMD_DEBUG_DUMP: {
+		uint32_t level = 0;
+		if (data_len >= sizeof(level)) {
+			memcpy(&level, data, sizeof(level));
+		}
+
+		if (level == 1) {
+			wican_debug_core_dump(send_to_host, q);
 		}
 		break; // OK
 	}

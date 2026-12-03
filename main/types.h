@@ -18,12 +18,9 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
-
-#ifndef __TYPES_H__
-#define __TYPES_H__
+#pragma once
 
 #define WICAN_RX_QUEUE_SIZE	100 // size of the input messages queue (used for all protocols)
-
 #define DEV_BUFFER_LENGTH	64
 
 typedef enum
@@ -34,13 +31,13 @@ typedef enum
 	DEV_UART
 } dev_channel_t;
 
-
 typedef struct __xdev_buffer
 {
 	int usLen;
 	uint8_t ucElement[DEV_BUFFER_LENGTH];
 	dev_channel_t dev_channel;
 } xdev_buffer;
+
 
 // Updates status of recent send() task (both CAN and K-Line).
 // Called from elm327 commands processor.
@@ -57,8 +54,3 @@ void notify_connection_closed(const dev_channel_t channel);
 // Fills adapter name for BLE and Wifi_AP.
 // Adapter name format is 'WiC_<config_server_get_wic_name()>.<MAC_address>' (i.e. 'WiC_MyName.562e5fd68549').
 void fill_adapter_name(char* name);
-
-// Converts hexadecimal blob representation
-void elm327_fill_data_from_hex_str(const char *str, uint8_t *data, int data_length);
-
-#endif

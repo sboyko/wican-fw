@@ -625,6 +625,8 @@ void app_main(void)
 	ESP_ERROR_CHECK(esp_netif_init());
 	ESP_ERROR_CHECK(esp_event_loop_create_default());
 
+	wican_debug_log_restart();
+
 	gpio_config_t io_output = {
 		.mode = GPIO_MODE_OUTPUT, //set as output mode
 		.pin_bit_mask = GPIO_OUTPUT_PIN_SEL, //bit mask of the pins to set

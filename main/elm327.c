@@ -232,10 +232,7 @@ static unsigned int elm327_parse_hex_str(const char *str, int len)
     return result;
 }
 
-/*
-* API (declared in types.h)
-*/
-void elm327_fill_data_from_hex_str(const char *str, uint8_t *data, int data_length)
+static void elm327_fill_data_from_hex_str(const char *str, uint8_t *data, int data_length)
 {
 	assert(strlen(str) >= data_length * 2);
 
@@ -1822,7 +1819,7 @@ static void fillDeviceInformation(char* buff)
 		offset += sprintf(buff + offset, "hv:%c.%c%c{%s}{%s},",
 			running_app_info.version[7], running_app_info.version[8], running_app_info.version[9]
 			,(esp_flash_encryption_cfg_verify_release_mode() ? "rel" : "dev")
-			,(settings_enciphered() ? "nve" : "nvn")
+			,(settings_enciphered() ? "enc" : "non")
 		);
 	} else {
 		offset += sprintf(buff + offset, "fv:__,hv:__,");

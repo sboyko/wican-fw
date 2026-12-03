@@ -40,6 +40,7 @@ Disable the Hardware Console Output
 #define ESP_LOG_MAIN 0
 
 #include <esp_check.h> // implies <esp_log.h>
+#include <esp_system.h>
 
 #if ESP_LOG_MAIN == 0
     #undef ESP_LOGV
@@ -82,8 +83,24 @@ typedef enum {
 // Describe error code depending on its type
 void wican_log_error(char* const buffer, int err_code, const wican_log_error_t err_type);
 
-// Output overall memory usage and the list of all tasksk with uxTaskGetStackHighWaterMark
+// Output overall memory usage and the list of all tasks with uxTaskGetStackHighWaterMark
 void wican_debug_mem_usage(
+	bool (*send_to_host)(const char*, uint32_t, QueueHandle_t *q),
+	QueueHandle_t *q
+);
+
+// Core Dump (in ELF format) encoded as '<hexadecimal_encoding>\r' lines
+void wican_debug_core_dump(
+	bool (*send_to_host)(const char*, uint32_t, QueueHandle_t *q),
+	QueueHandle_t *q
+);
+
+// In case last restart was due to crash then log it.
+// Should be called at the very beginning of app_main() after nvs_flash_init()
+void wican_debug_log_restart();
+
+// Obtains crash statistics
+void wican_debug_crash(
 	bool (*send_to_host)(const char*, uint32_t, QueueHandle_t *q),
 	QueueHandle_t *q
 );
