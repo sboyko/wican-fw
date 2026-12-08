@@ -7,7 +7,10 @@ Disable Application Logs (Compile-Time)
 
 Disable the Hardware Console Output
  menuconfig -> Component config -> ESP System Settings -> Channel for console output = None (CONFIG_ESP_CONSOLE_NONE=y)
- menuconfig -> Boot ROM behavior = Permanently silent (The rom log behavior can only be changed for once, specific eFuse bit(s) will be burned at app boot stage.)
+ menuconfig -> Boot ROM behavior = Permanently silent (The rom log behavior can only be changed for once, specific eFuse bit(s) will be burned at app boot stage 
+                                                       CONFIG_BOOT_ROM_LOG_ALWAYS_OFF=y   - Навсегда отключает вывод ROM-загрузчика
+                                                       CONFIG_BOOT_ROM_LOG_ON_GPIO_HIGH=y - Выводит логи ROM только если при старте на пин GPIO8 подана логическая единица (HIGH)
+                                                      )
 */
 
 // Note: 'configUSE_TRACE_FACILITY' turn on for debug purpose (Enables additional structure members and functions to assist with execution visualization and tracing)
