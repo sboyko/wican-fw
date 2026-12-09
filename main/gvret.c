@@ -694,7 +694,8 @@ static void gvret_broadcast_task(void *pvParameters)
 	uint8_t buff[4] = {0x1C,0xEF,0xAC,0xED};
     int addr_family = (int)pvParameters;
     int ip_protocol = 0;
-    struct sockaddr_in6 dest_addr;
+    //struct sockaddr_in6 dest_addr;
+	struct sockaddr_in dest_addr;
     char *broadcastIP = "255.255.255.255";
     struct sockaddr_in broadcastAddr; /* Broadcast address */
     struct sockaddr_in *dest_addr_ip4 = (struct sockaddr_in *)&dest_addr;

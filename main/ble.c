@@ -84,7 +84,7 @@ static uint8_t adv_config_done = 0;
 // Up to 251 bytes at the radio level (255 with MIC), so _242_ bytes available for attribute data.
 //
 #define BLE_ATT_DATA_MIN_SIZE                     20
-#define BLE_ATT_DATA_MAX_SIZE                     242 // intentionally smaller then 242 to prevents Message Integrity Check (MIC) failure (reason = 0x3d)
+#define BLE_ATT_DATA_MAX_SIZE                     244 // intentionally smaller then 242 to prevents Message Integrity Check (MIC) failure (reason = 0x3d)
 
 static uint8_t dev_name[32] = {0}; // sync with ESP_GAP_DEVICE_NAME_MAX(32)
 static uint8_t manufacturer[]="Abit";

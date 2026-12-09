@@ -97,28 +97,35 @@ void wican_debug_core_dump(
 	ESP_LOGW("COREDUMP", "Core Dump Found! Address: 0x%x, size: %u bytes", addr, size);
 
 	// Locate 'coredump' section in the Flash memory so it can be read in chunks
-	const esp_partition_t *pt = esp_partition_find_first(
+	const esp_partition_t *part = esp_partition_find_first(
 		ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_COREDUMP, NULL);
+	if (part == NULL) {
+		return;
+	}
 
-	if (pt != NULL) {
-		char chunk[DEV_BUFFER_LENGTH];
-		char chunk_hex[DEV_BUFFER_LENGTH*2];
+	static const size_t CHUNK_SIZE = DEV_BUFFER_LENGTH*2;
+	char* chunk_out = malloc(CHUNK_SIZE*2);
 
-		for (size_t offset = 0; offset < size; offset += sizeof(chunk)) {
-			const size_t to_read = (size - offset > sizeof(chunk)) ? sizeof(chunk) : (size - offset);
-			
-			if (esp_partition_read(pt, offset, chunk, to_read) == ESP_OK) {
-				int offset = 0;
-				for (int i = 0; i < to_read; i++) {
-					offset += sprintf(chunk_hex + offset, "%02X", chunk[i]);
-				}
-				send_to_host(chunk_hex, to_read*2, q);
-				send_to_host("\r", 0, q);
-			} else {
-				break;
+	const char *map_ptr;
+	esp_partition_mmap_handle_t map_handle;
+
+	for (size_t offset = 0; offset < size; offset += CHUNK_SIZE) {
+		const size_t to_read = (size - offset > CHUNK_SIZE) ? CHUNK_SIZE : (size - offset);
+
+		if (esp_partition_mmap(part, offset, to_read, ESP_PARTITION_MMAP_DATA, (const void **)&map_ptr, &map_handle) == ESP_OK) {
+			for (int i = 0; i < to_read; i++) {
+				sprintf(chunk_out + i*2, "%02X", map_ptr[i]);
 			}
+			send_to_host(chunk_out, to_read*2, q);
+			send_to_host("\r", 0, q);
+
+			esp_partition_munmap(map_handle);
+		} else {
+			break;
 		}
 	}
+
+	free(chunk_out);
 
 	// Deletes the dump so that it doesn't get processed again
 	esp_core_dump_image_erase();

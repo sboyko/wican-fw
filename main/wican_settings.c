@@ -100,9 +100,14 @@ static bool s_loaded[CFG_SETTINGS_COUNT] = {false};
  */
 esp_err_t settings_init()
 {
+	// If BLOCK_KEY3 is empty, the HMAC key will be auto-generated and burned in here.
 	esp_err_t ret = nvs_flash_init();
-	if (ret != ESP_OK) {
+
+	// If the 'nvs' partition contained old (unencrypted) data, or if the partition layout has become corrupted
+	if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+		// Erase the NVS partition in Flash (the HMAC key in eFuse remains untouched)
 		ESP_ERROR_CHECK(nvs_flash_erase());
+		// Repeat initialize — now the driver will allocate empty pages in an already encrypted state
 		ret = nvs_flash_init();
 	}
 	ESP_ERROR_CHECK(ret);
