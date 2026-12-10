@@ -83,8 +83,10 @@ static uint8_t adv_config_done = 0;
 // MAX: Using packet length extension introduced in Bluetooth 4.2:
 // Up to 251 bytes at the radio level (255 with MIC), so _242_ bytes available for attribute data.
 //
+
+// Each BLE packet has 3 header bytes, so the actual amount of data that can be sent is (MTU - 3).
 #define BLE_ATT_DATA_MIN_SIZE                     20
-#define BLE_ATT_DATA_MAX_SIZE                     244 // intentionally smaller then 242 to prevents Message Integrity Check (MIC) failure (reason = 0x3d)
+#define BLE_ATT_DATA_MAX_SIZE                     514
 
 static uint8_t dev_name[32] = {0}; // sync with ESP_GAP_DEVICE_NAME_MAX(32)
 static uint8_t manufacturer[]="Abit";
@@ -207,8 +209,6 @@ static const uint8_t heart_measurement_ccc[2]      = {0x00, 0x00}; // 2-bte (16-
 static const uint8_t no_value = 0;
 static uint16_t spp_conn_id = 0xffff;
 static esp_gatt_if_t spp_gatts_if = 0xff;
-// If the client sends a larger MTU size, the ble_max_data_size will be set to
-// the minium of BLE_ATT_DATA_MAX_SIZE and (spp_mtu_size - 3).
 // Since the default MTU size is 23 this is initially set to 20
 static uint16_t ble_max_data_size = BLE_ATT_DATA_MIN_SIZE;
 //static bool is_connected = false;
@@ -400,16 +400,17 @@ static bool ble_tx_ready()
 	}
 	return false;
 }
-static void ble_send(uint8_t* buf, uint8_t buf_len, int charactValueIndex)
+
+static void ble_send(uint8_t* buf, uint16_t buf_len, int charactValueIndex)
 {
+	if (buf == NULL || buf_len == 0) {
+		return;
+	}
+
 	const esp_err_t result = esp_ble_gatts_send_indicate(spp_gatts_if, spp_conn_id, profile_handle_table[charactValueIndex], buf_len, buf, false);
 	if (result != ESP_OK) {
 		ESP_LOGE(TAG, "esp_ble_gatts_send_indicate() fails: %d", result);
-	} else {
-		ESP_LOG_BUFFER_HEXDUMP(TAG, buf, buf_len, ESP_LOG_INFO);
 	}
-
-	//vTaskDelay(pdMS_TO_TICKS(3)); // prevents Message Integrity Check (MIC) failure (reason = 0x3d)
 }
 
 static bool start_advertising()
@@ -628,11 +629,7 @@ static void gatts_profile_event_handler(esp_gatts_cb_event_t event,
             // As noted in above the call to esp_ble_gatt_set_local_mtu is not sent by
             // Car Scanner ELM OBD2 on Android. So it uses the default MTU of 23.
             const int spp_mtu_size = param->mtu.mtu;
-            // Each BLE packet has 3 header bytes, so the actual amount of data that
-            // can be sent is (MTU - 3).
-            //
-            // set the max data size to the minimum of (spp_mtu_size - 3) and BLE_ATT_DATA_MAX_SIZE
-            ble_max_data_size = BLE_ATT_DATA_MAX_SIZE <= (spp_mtu_size - 3) ? BLE_ATT_DATA_MAX_SIZE : (spp_mtu_size -3);
+            ble_max_data_size = MAX(MIN(spp_mtu_size - 3, BLE_ATT_DATA_MAX_SIZE), BLE_ATT_DATA_MIN_SIZE);
             ESP_LOGI(TAG, "ESP_GATTS_MTU_EVT, mtu_size = %d, ble_buf_size = %d", spp_mtu_size, ble_max_data_size);
             break;
         case ESP_GATTS_CONF_EVT:
@@ -686,21 +683,23 @@ static void gatts_profile_event_handler(esp_gatts_cb_event_t event,
 
     	    spp_conn_id = param->connect.conn_id;
     	    spp_gatts_if = gatts_if;
+			ble_max_data_size = BLE_ATT_DATA_MIN_SIZE;
+
     	    //is_connected = true;
     	    xEventGroupSetBits(s_ble_event_group, BLE_CONNECTED_BIT);
-            /* start security connect with peer device when receive the connect event sent by the master */
+            // start security connect with peer device when receive the connect event sent by the master
             esp_ble_set_encryption(param->connect.remote_bda, ESP_BLE_SEC_ENCRYPT_MITM);
             break;
         case ESP_GATTS_DISCONNECT_EVT:
 			// Error 61 (0x3d) means "CONNECTION TERMINATED DUE TO MIC FAILURE". 
 			// The Message Integrity Check (MIC) is a 4-bytes extra field added to the BLE packet when encryption is enabled. 
-			//
             ESP_LOGW(TAG, "ESP_GATTS_DISCONNECT_EVT, disconnect reason 0x%x", param->disconnect.reason);
 
             //is_connected = false;
 			xEventGroupClearBits(s_ble_event_group, BLE_CONNECTED_BIT);
 			xEventGroupClearBits(s_ble_event_group, BLE_CONGEST_BIT);
 			notify_connection_closed(DEV_BLE);
+			xQueueReset(*xBle_TX_Queue);
 
 			wifi_network_restart();
         	config_server_restart();
@@ -781,120 +780,96 @@ static void gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_
 
 static void ble_task(void *pvParameters)
 {
-	uint8_t* ble_send_buf = malloc(BLE_ATT_DATA_MAX_SIZE); // no need to clear since task runs forever
+	uint8_t* ble_send_buf = malloc(BLE_ATT_DATA_MAX_SIZE + 3); // no need to clear since task runs forever
+	uint32_t ble_send_buf_len = 0;
 
 	xdev_buffer tx_buffer;
-	uint32_t ble_send_buf_len = 0;
-	int rx_size = -1;
 
-	while(1)
-	{
-wait_ble:
-				xEventGroupWaitBits(s_ble_event_group,
-									BLE_CONNECTED_BIT,
-									pdFALSE,
-									pdFALSE,
-									portMAX_DELAY);
+	while (true) {
 
-				if (xQueuePeek(*xBle_TX_Queue, &tx_buffer, pdMS_TO_TICKS(5)) != pdTRUE) {
-					if (rx_size < 0) {
-						rx_size = elm327_rx_queue_size(xBle_RX_Queue);
-					} else {
-						rx_size = -1;
-					}
-				} else {
-					rx_size = -1;
-				}
+		if (!ble_connected()) {
+			ble_send_buf_len = 0;
+		}
 
-				if (!ble_tx_ready()) {
-					vTaskDelay(pdMS_TO_TICKS(1));
-					goto wait_ble;
-				}
+		xEventGroupWaitBits(s_ble_event_group,
+							BLE_CONNECTED_BIT,
+							pdFALSE,
+							pdFALSE,
+							portMAX_DELAY);
 
-				int free_packet = esp_ble_get_cur_sendable_packets_num(spp_conn_id);
+		if (!ble_tx_ready()) {
+			vTaskDelay(pdMS_TO_TICKS(1));
+			continue;
+		}
 
-				if(free_packet > 0)
+		uint16_t free_packet = esp_ble_get_cur_sendable_packets_num(spp_conn_id);
+		if (free_packet == 0) {
+			vTaskDelay(pdMS_TO_TICKS(1));
+			continue;
+		}
+
+		const int rx_size = elm327_rx_queue_size(xBle_RX_Queue);
+		if (rx_size >= 0) {
+			char *buff = (char*) ble_send_buf;
+			sprintf(buff, "WAIT_%d\r", rx_size);
+			ble_send(ble_send_buf, strlen(buff), IDX_VALUE_COMM_RX);
+			continue;
+		}
+
+		const uint16_t cur_max_data_size = ble_max_data_size;
+
+		while(xQueuePeek(*xBle_TX_Queue, &tx_buffer, pdMS_TO_TICKS(ble_send_buf_len == 0 ? 4 : 1)))
+		{
+			// figure out how many packets are needed to send this tx_buffer
+			int num_req_packets = ((ble_send_buf_len + tx_buffer.usLen) / cur_max_data_size);
+			// Round up. Only part of a packet might be needed and integer math rounds down.
+			if((ble_send_buf_len + tx_buffer.usLen) % cur_max_data_size) {
+				num_req_packets++;
+			}
+
+			if(free_packet < num_req_packets) {
+				// We don't have enough free_packets to send this item
+				break;
+			}
+
+			xQueueReceive(*xBle_TX_Queue, &tx_buffer, 0);
+
+			int tx_buffer_copied = 0;
+			while(tx_buffer_copied < tx_buffer.usLen)
+			{
+				const int ble_send_buf_remaining = cur_max_data_size - ble_send_buf_len;
+				const int tx_buffer_remaining = tx_buffer.usLen - tx_buffer_copied;
+				// only copy bytes that will fit in the ble_send_buf
+				const int copy_len = tx_buffer_remaining >= ble_send_buf_remaining ? ble_send_buf_remaining : tx_buffer_remaining;
+				memcpy(ble_send_buf+ble_send_buf_len, tx_buffer.ucElement+tx_buffer_copied, copy_len);
+				ble_send_buf_len += copy_len;
+				tx_buffer_copied += copy_len;
+
+				// If we have a full ble_send_buf, send it. Otherwise wait to fill it with more bytes,
+				// If there are no more bytes to fill it with, then it will be sent at the end.
+				if(ble_send_buf_len == cur_max_data_size)
 				{
-					if (rx_size >= 0) {
-						char *buff = (char*) ble_send_buf;
-                        sprintf(buff, "WAIT_%d\r", rx_size);
-						ble_send(ble_send_buf, strlen(buff), IDX_VALUE_COMM_RX);
-						continue;
-					}
+					ble_send(ble_send_buf, ble_send_buf_len, IDX_VALUE_COMM_RX);
+					ble_send_buf_len = 0;
+					free_packet -= 1;
 
-					while(xQueuePeek(*xBle_TX_Queue, &tx_buffer, pdMS_TO_TICKS(2)))
+					if(free_packet == 0 && (tx_buffer.usLen - tx_buffer_copied) > 0)
 					{
-						// figure out how many packets are needed to send this tx_buffer
-						int num_req_packets = ((ble_send_buf_len + tx_buffer.usLen) / ble_max_data_size);
-						// Round up. Only part of a packet might be needed and integer math rounds down.
-						if((ble_send_buf_len + tx_buffer.usLen) % ble_max_data_size) {
-							num_req_packets++;
-						}
-
-						if(free_packet < num_req_packets) {
-							// We don't have enough free_packets to send this item
-							break;
-						}
-
-						xQueueReceive(*xBle_TX_Queue, &tx_buffer, 0);
-
-						int tx_buffer_copied = 0;
-						while(tx_buffer_copied < tx_buffer.usLen)
-						{
-							int ble_send_buf_remaining = ble_max_data_size - ble_send_buf_len;
-							int tx_buffer_remaining = tx_buffer.usLen - tx_buffer_copied;
-							// only copy bytes that will fit in the ble_send_buf
-							int copy_len = tx_buffer_remaining >= ble_send_buf_remaining ? ble_send_buf_remaining : tx_buffer_remaining;
-							memcpy(ble_send_buf+ble_send_buf_len, tx_buffer.ucElement+tx_buffer_copied, copy_len);
-							ble_send_buf_len += copy_len;
-							tx_buffer_copied += copy_len;
-
-							// If we have a full ble_send_buf, send it. Otherwise wait to fill it with more bytes,
-							// If there are no more bytes to fill it with, then it will be sent at the end.
-							if(ble_send_buf_len == ble_max_data_size)
-							{
-			//					xEventGroupWaitBits(s_ble_event_group,
-			//										BLE_CONNECTED_BIT,
-			//										pdFALSE,
-			//										pdFALSE,
-			//										portMAX_DELAY);
-			//					ESP_LOG_BUFFER_HEXDUMP(TAG, ble_send_buf, ble_send_buf_len, ESP_LOG_INFO);
-			
-								ble_send(ble_send_buf, ble_send_buf_len, IDX_VALUE_COMM_RX);
-								ble_send_buf_len = 0;
-								free_packet -= 1;
-
-								if(free_packet == 0 && (tx_buffer.usLen - tx_buffer_copied) > 0)
-								{
-									// We did a computation above to make sure we had a enough
-									// free_packets. If we are down to zero and there are still
-									// bytes to send, then something went wrong
-									ESP_LOGE(TAG, "Ran out of free_packets too soon");
-									break;
-								}
-							}
-						}
-					}
-					if(free_packet != 0 && ble_send_buf_len != 0)
-					{
-			//			ESP_LOG_BUFFER_HEXDUMP(TAG, ble_send_buf, ble_send_buf_len, ESP_LOG_INFO);
-						ble_send(ble_send_buf, ble_send_buf_len, IDX_VALUE_COMM_RX);
-						ble_send_buf_len = 0;
+						// We did a computation above to make sure we had a enough
+						// free_packets. If we are down to zero and there are still
+						// bytes to send, then something went wrong
+						ESP_LOGE(TAG, "Ran out of free_packets too soon");
+						break;
 					}
 				}
+			}
+		}
 
-		//		ESP_LOGI(TAG, "esp_ble_get_cur_sendable_packets_num 1: %d", esp_ble_get_cur_sendable_packets_num(spp_conn_id));
-		//		while(!ble_tx_ready())
-		//		{
-		//			vTaskDelay(pdMS_TO_TICKS(1));
-		//		}
-		//		xEventGroupWaitBits(s_ble_event_group,
-		//							BLE_CONNECTED_BIT,
-		//							pdFALSE,
-		//							pdFALSE,
-		//							portMAX_DELAY);
-		//		ble_send(ble_send_buf, ble_send_buf_len, IDX_VALUE_COMM_RX);
-		//		ESP_LOGI(TAG, "esp_ble_get_cur_sendable_packets_num 2: %d", esp_ble_get_cur_sendable_packets_num(spp_conn_id));
+		if(free_packet != 0 && ble_send_buf_len != 0)
+		{
+			ble_send(ble_send_buf, ble_send_buf_len, IDX_VALUE_COMM_RX);
+			ble_send_buf_len = 0;
+		}
 	}
 }
 
