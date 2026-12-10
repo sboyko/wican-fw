@@ -816,7 +816,7 @@ void app_main(void)
 		}
 	}
 
-	xTaskCreate(host_rx_task, "host_rx_task", 1024*4, NULL, 5, NULL);
+	xTaskCreate(host_rx_task, "host_rx_task", 1024*6, NULL, 5, NULL);
 	xTaskCreate(can_rx_task, "can_rx_task", 1024*3, NULL, 5, NULL);
 	xTaskCreate(nmea_rx_task, "nmea_rx_task", 1024*3, NULL, 5, NULL);
 	xTaskCreate(ping_pong_task, "ping_pong_task", 1024*2, NULL, 5, NULL);

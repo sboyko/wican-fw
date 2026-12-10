@@ -22,6 +22,9 @@
 #include <esp_ota_ops.h>
 #include <esp_mac.h>
 #include <esp_flash_encrypt.h>
+#include <esp_secure_boot.h>
+#include <esp_efuse.h>
+#include <esp_efuse_table.h>
 
 #include "esp_log_wican.h"
 #include "can.h"
@@ -1816,11 +1819,42 @@ static void fillDeviceInformation(char* buff)
 			running_app_info.version[1], running_app_info.version[2], running_app_info.version[3]
 		);
 
-		offset += sprintf(buff + offset, "hv:%c.%c%c{%s}{%s},",
+		offset += sprintf(buff + offset, "hv:%c.%c%c{",
 			running_app_info.version[7], running_app_info.version[8], running_app_info.version[9]
-			,(esp_flash_encryption_cfg_verify_release_mode() ? "rel" : "dev")
-			,(settings_enciphered() ? "enc" : "non")
 		);
+
+		// Security health check
+		bool releaseMode = true;
+		if (!esp_secure_boot_enabled()) {
+			offset += sprintf(buff + offset, "sb_");
+			releaseMode = false;
+		}
+		if (!esp_flash_encryption_cfg_verify_release_mode()) {
+			offset += sprintf(buff + offset, "fl_");
+			releaseMode = false;
+		}
+		if (!esp_efuse_read_field_bit(ESP_EFUSE_DIS_DOWNLOAD_MODE)) {
+			offset += sprintf(buff + offset, "dl_");
+			releaseMode = false;
+		}
+		if (esp_efuse_get_key_purpose(EFUSE_BLK_KEY0) != ESP_EFUSE_KEY_PURPOSE_SECURE_BOOT_DIGEST0 // Secure Boot v2 public key digest
+			|| esp_efuse_get_key_purpose(EFUSE_BLK_KEY1) != ESP_EFUSE_KEY_PURPOSE_XTS_AES_128_KEY  // Flash Encryption key
+			|| esp_efuse_get_key_purpose(EFUSE_BLK_KEY3) != ESP_EFUSE_KEY_PURPOSE_HMAC_UP          // NVS encryption key
+			|| esp_efuse_get_key_purpose(EFUSE_BLK_KEY4) != ESP_EFUSE_KEY_PURPOSE_HMAC_UP          // WiCAN Commands encryption key with Admin password
+			|| esp_efuse_get_key_purpose(EFUSE_BLK_KEY5) != ESP_EFUSE_KEY_PURPOSE_HMAC_UP          // WiCAN Commands encryption key (default, for initalization)
+			) {
+			offset += sprintf(buff + offset, "ks_");
+			releaseMode = false;
+		}
+		if (!settings_enciphered()) {
+			offset += sprintf(buff + offset, "nv_");
+			releaseMode = false;
+		}
+
+		if (!releaseMode) {
+			offset += sprintf(buff + offset, "}{");
+		}
+		offset += sprintf(buff + offset, "sec.%d},", (int)esp_efuse_read_secure_version());
 	} else {
 		offset += sprintf(buff + offset, "fv:__,hv:__,");
 	}
