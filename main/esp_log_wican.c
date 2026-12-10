@@ -104,7 +104,7 @@ void wican_debug_core_dump(
 	}
 
 	static const size_t CHUNK_SIZE = DEV_BUFFER_LENGTH*2;
-	char* chunk_out = malloc(CHUNK_SIZE*2);
+	char* chunk_out = malloc(CHUNK_SIZE*2 + 1); // for '\0'
 
 	const char *map_ptr;
 	esp_partition_mmap_handle_t map_handle;

@@ -7,7 +7,6 @@ esp_idf_components/
 *.o
 *.ko
 *.obj
-*.elf
 
 # Linker output
 *.ilk
