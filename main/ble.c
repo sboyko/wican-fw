@@ -26,6 +26,9 @@
 #include <esp_gatts_api.h>
 #include <esp_gatt_common_api.h>
 #include <esp_mac.h>
+#include <esp_timer.h>
+
+#include <stdatomic.h>
 
 #include "esp_log_wican.h"
 
@@ -33,8 +36,9 @@
 #include "ble.h"
 #include "config_server.h"
 #include "wican_settings.h"
-#include "wifi_network.h"
 #include "elm327.h"
+
+#define TAG  __func__
 
 /* Attributes State Machine */
 enum
@@ -57,9 +61,12 @@ enum
 #define ADV_CONFIG_FLAG                           (1 << 0)
 #define SCAN_RSP_CONFIG_FLAG                      (1 << 1)
 
-static uint8_t adv_config_done = 0;
-
-#define TAG  __func__
+#define CONN_PARAMS_DELAY_US        2000000U // 2 sec
+#define CONN_PARAMS_UPDATE_RETRIES  2U
+#define CONN_PARAMS_INTERVAL_MIN    6U  // 7.5 ms
+#define CONN_PARAMS_INTERVAL_MAX    12U // 15 ms
+#define CONN_PARAMS_LATENCY         0U
+#define CONN_PARAMS_TIMEOUT         400U // 4 sec
 
 #define HEART_PROFILE_NUM                         1
 #define HEART_PROFILE_APP_IDX                     0
@@ -81,12 +88,17 @@ static uint8_t adv_config_done = 0;
 // With an ATT write request (or notification), 3 bytes are used by command type and attribute ID, _20_ bytes are left for the attribute data.
 //
 // MAX: Using packet length extension introduced in Bluetooth 4.2:
-// Up to 251 bytes at the radio level (255 with MIC), so _242_ bytes available for attribute data.
+// Up to 251 bytes at the radio level (255 with MIC), so _244_ bytes available for attribute data.
 //
 
 // Each BLE packet has 3 header bytes, so the actual amount of data that can be sent is (MTU - 3).
-#define BLE_ATT_DATA_MIN_SIZE                     20
-#define BLE_ATT_DATA_MAX_SIZE                     514
+#define BLE_LOCAL_MTU           517
+#define BLE_ATT_DATA_MIN_SIZE   20
+#define BLE_ATT_DATA_MAX_SIZE   512
+// Actual ATT MTU and chosen notification limit are different quantities.
+#define BLE_TX_CHUNK_LIMIT      495
+_Static_assert(BLE_TX_CHUNK_LIMIT >= 20 && BLE_TX_CHUNK_LIMIT <= BLE_ATT_DATA_MAX_SIZE,
+               "Invalid notification limit");
 
 static uint8_t dev_name[32] = {0}; // sync with ESP_GAP_DEVICE_NAME_MAX(32)
 static uint8_t manufacturer[]="Abit";
@@ -104,9 +116,11 @@ static TaskHandle_t xble_handle = NULL;
 //    [0] = {EXT_ADV_HANDLE, EXT_ADV_DURATION, EXT_ADV_MAX_EVENTS},
 //};
 
+static uint8_t adv_config_done = 0;
+
 static esp_ble_adv_params_t heart_rate_adv_params = {
-    .adv_int_min       = 0x80, // advertising min interval, Time = interval * 0.625 ms (absolute minimum BLE advertising interval is 20 ms)
-    .adv_int_max       = 0x100, // advertising max interval, Time = interval * 0.625 ms (absolute maximum BLE advertising interval is 10.24 seconds)
+    .adv_int_min       = 0x30, // advertising min interval, Time = interval * 0.625 ms (absolute minimum BLE advertising interval is 20 ms)
+    .adv_int_max       = 0x50, // advertising max interval, Time = interval * 0.625 ms (absolute maximum BLE advertising interval is 10.24 seconds)
     .adv_type          = ADV_TYPE_IND,
     .own_addr_type     = BLE_ADDR_TYPE_RPA_PUBLIC,
     .channel_map       = ADV_CHNL_ALL,
@@ -126,10 +140,6 @@ static esp_ble_adv_data_t heart_rate_adv_config = {
     .min_interval = ESP_BLE_CONN_INT_MIN, // 7.5 мс (предпочтительный интервал для клиента)
     .max_interval = 0x0C, // 15 мс
     .appearance = 0x00,
-    .manufacturer_len = 0, //TEST_MANUFACTURER_DATA_LEN,
-    .p_manufacturer_data =  NULL, //&test_manufacturer[0],
-    .service_data_len = 0,
-    .p_service_data = NULL,
     .service_uuid_len = sizeof(sec_service_uuid),
     .p_service_uuid = sec_service_uuid,
     .flag = (ESP_BLE_ADV_FLAG_GEN_DISC | ESP_BLE_ADV_FLAG_BREDR_NOT_SPT),
@@ -189,6 +199,61 @@ static struct gatts_profile_inst heart_rate_profile_tab[HEART_PROFILE_NUM] = {
 
 static QueueHandle_t *xBle_TX_Queue = NULL, *xBle_RX_Queue = NULL;
 static esp_ble_conn_update_params_t conn_params = {0};
+static esp_timer_handle_t conn_params_timer = NULL;
+static uint8_t conn_params_retry_count = 0;
+static esp_timer_handle_t phy_timer = NULL;
+static uint8_t phy_retry_count = 0;
+static atomic_uint ble_tx_session = 0;
+// Since the default MTU size is 23 this is initially set to 20
+static atomic_uint ble_max_data_size = BLE_ATT_DATA_MIN_SIZE;
+typedef struct {
+    esp_gatt_conn_params_t conn;
+    uint16_t mtu, tx_dle, rx_dle;
+    uint8_t tx_phy, rx_phy;
+} ble_link_info_t;
+
+static portMUX_TYPE link_lock = portMUX_INITIALIZER_UNLOCKED;
+static ble_link_info_t link_info = { .mtu = 23 };
+
+static const char *link_phy_name(unsigned phy)
+{
+    switch (phy) {
+    case 1: return "1M";
+    case 2: return "2M";
+    case 3: return "Coded";
+    default: return "?";
+    }
+}
+
+// One interval unit is 125 hundredths of a millisecond.
+#define BLE_MS_ARGS(v) ((unsigned)(v) * 125U / 100U), ((unsigned)(v) * 125U % 100U)
+
+static void link_reset(const esp_gatt_conn_params_t *initial)
+{
+    ble_link_info_t fresh = { .mtu = 23 };
+    if (initial) fresh.conn = *initial;
+    portENTER_CRITICAL(&link_lock);
+    link_info = fresh;
+    atomic_store(&ble_max_data_size, BLE_ATT_DATA_MIN_SIZE);
+    portEXIT_CRITICAL(&link_lock);
+}
+
+static void link_read_phy(void)
+{
+    esp_err_t err = esp_ble_gap_read_phy(conn_params.bda);
+    if (err != ESP_OK) ESP_LOGW(TAG, "Read PHY request: %s", esp_err_to_name(err));
+}
+
+static void link_save_phy(unsigned tx, unsigned rx)
+{
+    portENTER_CRITICAL(&link_lock);
+    link_info.tx_phy = tx;
+    link_info.rx_phy = rx;
+    portEXIT_CRITICAL(&link_lock);
+    ESP_LOGW(TAG, "PHY TX=%s RX=%s", link_phy_name(tx), link_phy_name(rx));
+}
+
+
 /* Service */
 static const uint16_t GATTS_UUID_COMM_SERVICE      = 0xfee0;
 static const uint16_t GATTS_UUID_COMM_CHAR_TX      = 0xfee1;
@@ -209,9 +274,7 @@ static const uint8_t heart_measurement_ccc[2]      = {0x00, 0x00}; // 2-bte (16-
 static const uint8_t no_value = 0;
 static uint16_t spp_conn_id = 0xffff;
 static esp_gatt_if_t spp_gatts_if = 0xff;
-// Since the default MTU size is 23 this is initially set to 20
-static uint16_t ble_max_data_size = BLE_ATT_DATA_MIN_SIZE;
-//static bool is_connected = false;
+static atomic_bool ble_stopping = false;
 
 /* Full Database Description - Used to add attributes into the database */
 static const esp_gatts_attr_db_t gatt_db[HRS_IDX_NB] =
@@ -228,7 +291,7 @@ static const esp_gatts_attr_db_t gatt_db[HRS_IDX_NB] =
 
 	    // Characteristic Value
 	    [IDX_VALUE_COMM_TX] =
-	    {{ESP_GATT_RSP_BY_APP}, {ESP_UUID_LEN_16, (uint8_t *)&GATTS_UUID_COMM_CHAR_TX, ESP_GATT_PERM_READ | ESP_GATT_PERM_WRITE,
+	    {{ESP_GATT_RSP_BY_APP}, {ESP_UUID_LEN_16, (uint8_t *)&GATTS_UUID_COMM_CHAR_TX, ESP_GATT_PERM_WRITE_ENC_MITM,
 			BLE_ATT_DATA_MIN_SIZE, 0, NULL}},
 
 	    // Characteristic Declaration
@@ -238,13 +301,13 @@ static const esp_gatts_attr_db_t gatt_db[HRS_IDX_NB] =
 
 	    // Characteristic Value
 	    [IDX_VALUE_COMM_RX] =
-	    {{ESP_GATT_RSP_BY_APP}, {ESP_UUID_LEN_16, (uint8_t *)&GATTS_UUID_COMM_CHAR_RX, ESP_GATT_PERM_READ,
+	    {{ESP_GATT_RSP_BY_APP}, {ESP_UUID_LEN_16, (uint8_t *)&GATTS_UUID_COMM_CHAR_RX, ESP_GATT_PERM_READ_ENC_MITM,
 			BLE_ATT_DATA_MIN_SIZE, 0, NULL}},
 
 	    // Client Characteristic Configuration Descriptor
 		// WinRt runtime requires existing of CCCD to subscribe for notifications on Rx characteristic
 	    [IDX_CHAR_DESC_COMM_RX]  =
-	    {{ESP_GATT_AUTO_RSP}, {ESP_UUID_LEN_16, (uint8_t *)&character_client_config_uuid, ESP_GATT_PERM_READ | ESP_GATT_PERM_WRITE,
+	    {{ESP_GATT_AUTO_RSP}, {ESP_UUID_LEN_16, (uint8_t *)&character_client_config_uuid, ESP_GATT_PERM_READ | ESP_GATT_PERM_WRITE_ENC_MITM,
 	      sizeof(heart_measurement_ccc), sizeof(heart_measurement_ccc), (uint8_t *)heart_measurement_ccc}},
 
 		// Characteristic Declaration
@@ -254,7 +317,7 @@ static const esp_gatts_attr_db_t gatt_db[HRS_IDX_NB] =
 
 		// Characteristic Value
 		[IDX_VALUE_BLE_STATUS] =
-		{{ESP_GATT_RSP_BY_APP}, {ESP_UUID_LEN_16, (uint8_t *)&GATTS_UUID_BLE_STATUS, ESP_GATT_PERM_READ | ESP_GATT_PERM_WRITE,
+		{{ESP_GATT_RSP_BY_APP}, {ESP_UUID_LEN_16, (uint8_t *)&GATTS_UUID_BLE_STATUS, ESP_GATT_PERM_READ_ENC_MITM | ESP_GATT_PERM_WRITE_ENC_MITM,
 			CHAR_DECLARATION_SIZE, CHAR_DECLARATION_SIZE, (uint8_t *)&no_value}},
 
 };
@@ -339,7 +402,7 @@ static char* esp_auth_req_to_str(esp_ble_auth_req_t auth_req)
 
 static void logBtDeviceAddress(const char* logPrefix, const esp_bd_addr_t bd_addr, const esp_ble_addr_type_t bd_addr_type)
 {
-	ESP_LOGW(logPrefix, "type(%d) "MACSTR, bd_addr_type, MAC2STR(bd_addr));
+	ESP_LOGI(logPrefix, "type(%d) "MACSTR, bd_addr_type, MAC2STR(bd_addr));
 }
 
 static void show_bonded_devices(void)
@@ -393,24 +456,33 @@ static void __attribute__((unused)) remove_all_bonded_devices(void)
     free(dev_list);
 }
 
-static bool ble_tx_ready()
+static bool ble_connected()
 {
-	if (ble_connected()) {
-		return (xEventGroupGetBits(s_ble_event_group) & BLE_CONGEST_BIT) == 0;
+	if (s_ble_event_group != NULL) {
+		return (xEventGroupGetBits(s_ble_event_group) & BLE_CONNECTED_BIT) == BLE_CONNECTED_BIT;
 	}
 	return false;
 }
 
-static void ble_send(uint8_t* buf, uint16_t buf_len, int charactValueIndex)
+static bool ble_tx_ready()
+{
+	if (atomic_load(&ble_stopping)) {
+        return false;
+    }
+	if (!ble_connected()) {
+		return false;
+	}
+	return (xEventGroupGetBits(s_ble_event_group) & BLE_CONGEST_BIT) == 0;
+}
+
+static esp_err_t ble_send(uint8_t* buf, uint16_t buf_len, int charactValueIndex)
 {
 	if (buf == NULL || buf_len == 0) {
-		return;
+		return ESP_ERR_INVALID_ARG;
 	}
 
-	const esp_err_t result = esp_ble_gatts_send_indicate(spp_gatts_if, spp_conn_id, profile_handle_table[charactValueIndex], buf_len, buf, false);
-	if (result != ESP_OK) {
-		ESP_LOGE(TAG, "esp_ble_gatts_send_indicate() fails: %d", result);
-	}
+	return esp_ble_gatts_send_indicate(spp_gatts_if, spp_conn_id,
+		profile_handle_table[charactValueIndex], buf_len, buf, false);
 }
 
 static bool start_advertising()
@@ -422,6 +494,33 @@ static bool start_advertising()
 	//	ESP_LOGI(TAG, "esp_ble_gap_start_advertising() done");
 	}
 	return status == ESP_OK;
+}
+
+static bool conn_params_suitable(const uint16_t interval, const uint16_t latency)
+{
+	return interval >= CONN_PARAMS_INTERVAL_MIN
+		&& interval <= CONN_PARAMS_INTERVAL_MAX
+		&& latency == CONN_PARAMS_LATENCY;
+}
+
+// Переход на 2 Мбит/с (если в ПК адаптер Bluetooth 5.0+)
+static void phy_timer_cb(void *arg)
+{
+    if (!ble_connected() || atomic_load(&ble_stopping) || phy_retry_count >= 3) {
+        return;
+    }
+    phy_retry_count++;
+
+	esp_err_t ret = esp_ble_gap_set_preferred_phy(
+		conn_params.bda,                 // MAC-адрес подключенного устройства
+		0,                               // Использовать заданные маски TX/RX
+		ESP_BLE_GAP_PHY_2M_PREF_MASK,    // Предпочтительный TX: 2M
+		ESP_BLE_GAP_PHY_2M_PREF_MASK,    // Предпочтительный RX: 2M
+		ESP_BLE_GAP_PHY_OPTIONS_NO_PREF  // Опции кодирования (нужны только для Coded PHY)
+	);
+	if (ret != ESP_OK) {
+		ESP_LOGE(TAG, "Set preferred PHY failed: %s", esp_err_to_name(ret));
+	}
 }
 
 static void gap_event_handler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *param)
@@ -470,7 +569,7 @@ static void gap_event_handler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param
         /* The app will receive this evt when the IO has DisplayYesNO capability and the peer device IO also has DisplayYesNo capability.
         show the passkey number to the user to confirm it with the number displayed by peer device. */
         esp_ble_confirm_reply(param->ble_security.ble_req.bd_addr, true);
-        ESP_LOGI(TAG, "ESP_GAP_BLE_NC_REQ_EVT, the passkey Notify number:%" PRIu32, param->ble_security.key_notif.passkey);
+        
         break;
     case ESP_GAP_BLE_SEC_REQ_EVT:
         /* send the positive(true) security response to the peer device to accept the security request.
@@ -479,7 +578,7 @@ static void gap_event_handler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param
         break;
     case ESP_GAP_BLE_PASSKEY_NOTIF_EVT:  ///the app will receive this evt when the IO  has Output capability and the peer device IO has Input capability.
         ///show the passkey number to the user to input it in the peer device.
-        ESP_LOGW(TAG, "passkey notify: %" PRIu32, param->ble_security.key_notif.passkey);
+        
         break;
     case ESP_GAP_BLE_KEY_EVT:
         //shows the ble key info share with peer device to the user.
@@ -495,11 +594,11 @@ static void gap_event_handler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param
 		logBtDeviceAddress("Ble auth", param->ble_security.auth_cmpl.bd_addr, param->ble_security.auth_cmpl.addr_type);
         show_bonded_devices();
 
-		esp_gap_conn_params_t conn_params = {0};
-		if (esp_ble_get_current_conn_params(param->ble_security.auth_cmpl.bd_addr, &conn_params) == ESP_OK) {
-			ESP_LOGI(TAG, "current_conn_params: interval = %d , latency = %d , timeout = %d", conn_params.interval, conn_params.latency, conn_params.timeout);
+		if (phy_timer != NULL) {
+			esp_timer_stop(phy_timer);
+			esp_timer_start_once(phy_timer, 300000ULL);
 		} else {
-			ESP_LOGE(TAG, "get_current_conn_params() fails");
+			phy_timer_cb(NULL);
 		}
 
 		break;
@@ -518,24 +617,136 @@ static void gap_event_handler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param
             break;
         }
 
-        esp_err_t status = esp_ble_gap_config_adv_data(&heart_rate_adv_config);
-        if (status != ESP_OK) {
-            ESP_LOGE(TAG, "esp_ble_gap_config_adv_data(advertising) fails: %d", status);
+        esp_err_t ret = esp_ble_gap_config_adv_data(&heart_rate_adv_config);
+        if (ret != ESP_OK) {
+            ESP_LOGE(TAG, "esp_ble_gap_config_adv_data(advertising) fails: %s", esp_err_to_name(ret));
         } else {
             adv_config_done |= ADV_CONFIG_FLAG;
         }
 
-        status = esp_ble_gap_config_adv_data(&heart_rate_scan_rsp_config);
-        if (status != ESP_OK) {
-			ESP_LOGE(TAG, "esp_ble_gap_config_adv_data(scan_rsp) fails: %d", status);
+        ret = esp_ble_gap_config_adv_data(&heart_rate_scan_rsp_config);
+        if (ret != ESP_OK) {
+			ESP_LOGE(TAG, "esp_ble_gap_config_adv_data(scan_rsp) fails: %s", esp_err_to_name(ret));
         } else {
             adv_config_done |= SCAN_RSP_CONFIG_FLAG;
         }
 
         break;
+
+	case ESP_GAP_BLE_SET_PKT_LENGTH_COMPLETE_EVT: {
+        if (!ble_connected()) break;
+        if (param->pkt_data_length_cmpl.status != ESP_BT_STATUS_SUCCESS) {
+            ESP_LOGE(TAG, "DLE status=%d", param->pkt_data_length_cmpl.status);
+            break;
+        }
+        unsigned tx = param->pkt_data_length_cmpl.params.tx_len;
+        unsigned rx = param->pkt_data_length_cmpl.params.rx_len;
+        portENTER_CRITICAL(&link_lock);
+        link_info.tx_dle = tx;
+        link_info.rx_dle = rx;
+        portEXIT_CRITICAL(&link_lock);
+        ESP_LOGW(TAG, "DLE TX=%u RX=%u", tx, rx);
+        break;
+    }
+    case ESP_GAP_BLE_PHY_UPDATE_COMPLETE_EVT:
+        if (!ble_connected() || memcmp(param->phy_update.bda, conn_params.bda, ESP_BD_ADDR_LEN)) {
+			break;
+		}
+
+		const esp_bt_status_t status = param->phy_update.status;
+
+		if (status == ESP_BT_STATUS_SUCCESS) {
+			link_save_phy(param->phy_update.tx_phy, param->phy_update.rx_phy);
+		} else if (
+			status == ESP_BT_STATUS_HCI_DIFF_TRANSACTION_COLLISION ||
+			status == ESP_BT_STATUS_HCI_LMP_ERR_TRANS_COLLISION)
+		{
+			ESP_LOGE(TAG, "PHY collision, status=%d (0x%X)", status, (unsigned)status);
+
+			if (phy_retry_count < 3) {
+				esp_timer_stop(phy_timer);
+				esp_timer_start_once(phy_timer, 500000ULL);
+			} else {
+				link_read_phy();
+			}
+		} else {
+            ESP_LOGE(TAG, "PHY update status=%d (0x%X)", status, (unsigned)status);
+            link_read_phy();
+        }
+        break;
+
+    case ESP_GAP_BLE_READ_PHY_COMPLETE_EVT:
+        if (!ble_connected() || memcmp(param->read_phy.bda, conn_params.bda, ESP_BD_ADDR_LEN)) {
+			break;
+		}
+
+        if (param->read_phy.status == ESP_BT_STATUS_SUCCESS) {
+            link_save_phy(param->read_phy.tx_phy, param->read_phy.rx_phy);
+        } else {
+            ESP_LOGW(TAG, "PHY read status=%d", param->read_phy.status);
+        }
+        break;
+
+    case ESP_GAP_BLE_UPDATE_CONN_PARAMS_EVT: {
+        if (!ble_connected()) {
+			break;
+		}
+
+        const bool ok = param->update_conn_params.status == ESP_BT_STATUS_SUCCESS;
+
+        if (ok) {
+            portENTER_CRITICAL(&link_lock);
+            link_info.conn.interval = param->update_conn_params.conn_int;
+            link_info.conn.latency = param->update_conn_params.latency;
+            link_info.conn.timeout = param->update_conn_params.timeout;
+            portEXIT_CRITICAL(&link_lock);
+            ESP_LOGW(TAG, "ESP_GAP_BLE_UPDATE_CONN_PARAMS_EVT, interval=%u.%02ums, min=%u.%02ums, max=%u.%02ums, latency=%u, timeout=%ums",
+                     BLE_MS_ARGS(param->update_conn_params.conn_int),
+                     BLE_MS_ARGS(param->update_conn_params.min_int),
+                     BLE_MS_ARGS(param->update_conn_params.max_int),
+                     (unsigned)param->update_conn_params.latency,
+                     (unsigned)param->update_conn_params.timeout * 10U);
+        } else {
+            ESP_LOGE(TAG, "ESP_GAP_BLE_UPDATE_CONN_PARAMS_EVT, update status=%d", param->update_conn_params.status);
+        }
+
+        if (conn_params_timer) {
+            esp_timer_stop(conn_params_timer);
+            if (conn_params_retry_count < CONN_PARAMS_UPDATE_RETRIES &&
+                (!ok || !conn_params_suitable(param->update_conn_params.conn_int,
+                                              param->update_conn_params.latency))) {
+                esp_timer_start_once(conn_params_timer, CONN_PARAMS_DELAY_US);
+            }
+        }
+        break;
+    }
+
     default:
         break;
     }
+}
+
+// Connection parameters setup callback
+static void conn_params_timer_cb(void *arg)
+{
+	if (!ble_connected()) {
+		return;
+	}
+	conn_params_retry_count += 1;
+
+	conn_params.latency = CONN_PARAMS_LATENCY;
+	conn_params.min_int = CONN_PARAMS_INTERVAL_MIN;
+	conn_params.max_int = CONN_PARAMS_INTERVAL_MAX;
+	conn_params.timeout = CONN_PARAMS_TIMEOUT;
+
+	esp_err_t err = esp_ble_gap_update_conn_params(&conn_params);
+	if (err == ESP_OK) {
+		ESP_LOGW(TAG, "Requesting conn params update (attempt %u/%u), int_min = %d , int_max = %d , latency = %d , timeout = %d",
+			conn_params_retry_count, CONN_PARAMS_UPDATE_RETRIES,
+			conn_params.min_int, conn_params.max_int, conn_params.latency, conn_params.timeout);
+	} else {
+		ESP_LOGE(TAG, "esp_ble_gap_update_conn_params failed: %s", esp_err_to_name(err));
+	}
 }
 
 static void gatts_profile_event_handler(esp_gatts_cb_event_t event,
@@ -560,53 +771,56 @@ static void gatts_profile_event_handler(esp_gatts_cb_event_t event,
             	rsp.attr_value.handle = param->read.handle;
             	rsp.attr_value.len = 1;
             	rsp.attr_value.value[0] = ((settings_get_int(CFG_WIC_HSI) & WIC_HSI_BLE) == WIC_HSI_BLE);
-				const esp_err_t result = esp_ble_gatts_send_response(gatts_if, param->read.conn_id, param->read.trans_id, param->reg.status, &rsp);
+				const esp_err_t result = esp_ble_gatts_send_response(gatts_if, param->read.conn_id, param->read.trans_id, ESP_GATT_OK, &rsp);
 				if (result != ESP_OK) {
 					ESP_LOGE(TAG, "esp_ble_gatts_send_response(status) fails: %d", result);
 				}
             }
             break;
         case ESP_GATTS_WRITE_EVT:
-            ESP_LOGI(TAG, "ESP_GATTS_WRITE_EVT, write value:");
-            ESP_LOG_BUFFER_HEX(TAG, param->write.value, param->write.len);
+            //ESP_LOGI(TAG, "ESP_GATTS_WRITE_EVT, write value:");
+            //ESP_LOG_BUFFER_HEX(TAG, param->write.value, param->write.len);
 
             if(profile_handle_table[IDX_VALUE_COMM_TX] == param->write.handle)
             {
-				if (param->write.need_rsp) {
-					esp_gatt_rsp_t rsp = {0};
-					rsp.attr_value.handle = param->write.handle;
-					const esp_err_t result = esp_ble_gatts_send_response(gatts_if, param->write.conn_id, param->write.trans_id, ESP_GATT_OK, &rsp);
-					if (result != ESP_OK) {
-						ESP_LOGE(TAG, "esp_ble_gatts_send_response(tx) fails: %d", result);
-					} else {
-						ESP_LOGW(TAG, "response sent");
-					}
-				}
-
 				rx_buffer.dev_channel = DEV_BLE;
 
 				int offset = 0;
 				while (offset < param->write.len) {
 					rx_buffer.usLen = MIN(param->write.len - offset, sizeof(rx_buffer.ucElement));
 					memcpy(rx_buffer.ucElement, param->write.value + offset, rx_buffer.usLen);
-					if (xQueueSend(*xBle_RX_Queue, &rx_buffer, pdMS_TO_TICKS(20)) != pdTRUE) {
+					if (xQueueSend(*xBle_RX_Queue, &rx_buffer, pdMS_TO_TICKS(2)) != pdTRUE) {
 						ESP_LOGW(TAG, "BLE rx_queue overflow, tx_queue = %d", uxQueueMessagesWaiting(*xBle_TX_Queue));
 						break;
 					}
 					offset += rx_buffer.usLen;
 				}
-            }
+
+				if (param->write.need_rsp) {
+					esp_gatt_rsp_t rsp = {0};
+					rsp.attr_value.handle = param->write.handle;
+					const esp_gatt_status_t status = (offset < param->write.len ? ESP_GATT_INSUF_RESOURCE : ESP_GATT_OK);
+					const esp_err_t result = esp_ble_gatts_send_response(gatts_if, param->write.conn_id, param->write.trans_id, status, &rsp);
+					if (result != ESP_OK) {
+						ESP_LOGE(TAG, "esp_ble_gatts_send_response(tx) fails: %d", result);
+					} else {
+						ESP_LOGW(TAG, "response sent");
+					}
+				}
+			}
             else if(profile_handle_table[IDX_VALUE_BLE_STATUS] == param->write.handle)
             {
             	if(param->write.len == 1 && (param->write.value[0] == 0 || param->write.value[0] == 1))
             	{
             		config_server_set_ble_config(param->write.value[0]);
-					ble_send(param->write.value, 1, IDX_VALUE_BLE_STATUS); // simple reply
+					if (ble_send(param->write.value, 1, IDX_VALUE_BLE_STATUS) != ESP_OK) {
+                    ESP_LOGE(TAG, "BLE status notification failed");
+                }
             	}
             }
 			else if(profile_handle_table[IDX_CHAR_DESC_COMM_RX] == param->write.handle)
 			{
-				ESP_LOGI(TAG, "Write Rx CCCD, data: %02X %02X",
+				ESP_LOGW(TAG, "Write Rx CCCD, data: %02X %02X",
 					param->write.len > 0 ? (int)param->write.value[0] : 0xFF,
 					param->write.len > 1 ? (int)param->write.value[1] : 0xFF);
 
@@ -617,21 +831,24 @@ static void gatts_profile_event_handler(esp_gatts_cb_event_t event,
             break;
         case ESP_GATTS_EXEC_WRITE_EVT:
             break;
-        case ESP_GATTS_MTU_EVT:
-            // NOTE: The ESP32 documentation doesn't explain how MTU negotiation works.
-            // From the ESP SPP server demo, the characteristic is declared with a size of 512
-            // and then this event determines the actual MTU size.
-			// From experimentation the esp_ble_gatt_set_local_mtu function is related to this.
-			// It seems the value set by esp_ble_gatt_set_local_mtu is sent to the client during
-			// the connection. Then if the client supports it, it will send this ESP_GATTS_MTU_EVT
-			// with the MTU value the client can support.
-            //
-            // As noted in above the call to esp_ble_gatt_set_local_mtu is not sent by
-            // Car Scanner ELM OBD2 on Android. So it uses the default MTU of 23.
-            const int spp_mtu_size = param->mtu.mtu;
-            ble_max_data_size = MAX(MIN(spp_mtu_size - 3, BLE_ATT_DATA_MAX_SIZE), BLE_ATT_DATA_MIN_SIZE);
-            ESP_LOGI(TAG, "ESP_GATTS_MTU_EVT, mtu_size = %d, ble_buf_size = %d", spp_mtu_size, ble_max_data_size);
-            break;
+        case ESP_GATTS_MTU_EVT: {
+            unsigned mtu = param->mtu.mtu;
+            if (mtu < 23 || param->mtu.conn_id != spp_conn_id) break;
+            unsigned chunk = MIN(mtu - 3U, BLE_TX_CHUNK_LIMIT);
+            portENTER_CRITICAL(&link_lock);
+            link_info.mtu = mtu;
+            atomic_store(&ble_max_data_size, chunk);
+            portEXIT_CRITICAL(&link_lock);
+            ESP_LOGW(TAG, "ATT MTU=%u, TX chunk=%u", mtu, chunk);
+
+			// Максимальный размер физического пакета (Data Length Extension)
+			esp_err_t ret = esp_ble_gap_set_pkt_data_len(conn_params.bda, 251);
+			if (ret != ESP_OK) {
+				ESP_LOGE(TAG, "Set maximum LE data packet failed: %s", esp_err_to_name(ret));
+			}
+
+			break;
+        }
         case ESP_GATTS_CONF_EVT:
             break;
         case ESP_GATTS_UNREG_EVT:
@@ -643,68 +860,68 @@ static void gatts_profile_event_handler(esp_gatts_cb_event_t event,
         case ESP_GATTS_STOP_EVT:
             break;
         case ESP_GATTS_CONNECT_EVT:
-			esp_bd_addr_t local_addr;
-			uint8_t local_addr_type;
-			if (esp_ble_gap_get_local_used_addr(local_addr, &local_addr_type) == ESP_OK) {
-				logBtDeviceAddress("Ble local", local_addr, local_addr_type);
-			}
-			logBtDeviceAddress("Ble remote", param->connect.remote_bda, param->connect.ble_addr_type);
+			// esp_bd_addr_t local_addr;
+			// uint8_t local_addr_type;
+			// if (esp_ble_gap_get_local_used_addr(local_addr, &local_addr_type) == ESP_OK) {
+			// 	logBtDeviceAddress("Ble local", local_addr, local_addr_type);
+			// }
+			// logBtDeviceAddress("Ble remote", param->connect.remote_bda, param->connect.ble_addr_type);
 
-			config_server_stop();
-        	wifi_network_deinit();
+			ESP_LOGW(TAG, "ESP_GATTS_CONNECT_EVT, conn_id=%u, interval=%u (%u.%02u ms), latency=%u, timeout=%u (%u ms)",
+				param->connect.conn_id,
+				param->connect.conn_params.interval,
+				BLE_MS_ARGS(param->connect.conn_params.interval),
+				param->connect.conn_params.latency,
+				param->connect.conn_params.timeout,
+				param->connect.conn_params.timeout * 10);
 
+			link_reset(&param->connect.conn_params);
 			memcpy(conn_params.bda, param->connect.remote_bda, sizeof(esp_bd_addr_t));
-			conn_params.latency = 0;
-			conn_params.min_int = 0x0C; // 15 ms
-			conn_params.max_int = 0x0C; // 15 ms
-			conn_params.timeout = ESP_BLE_CONN_SUP_TOUT_MAX / 8; // 4s
 
-			if (esp_ble_gap_update_conn_params(&conn_params) == ESP_OK) {
-				ESP_LOGI(TAG, "update_conn_params: interval_min = %d , interval_max = %d , latency = %d , timeout = %d",
-					conn_params.min_int, conn_params.max_int, conn_params.latency, conn_params.timeout);
-			} else {
-				ESP_LOGE(TAG, "update(conn_params) fails");
-			}
-
-			// Максимальный размер физического пакета (Data Length Extension)
-			esp_ble_gap_set_pkt_data_len(param->connect.remote_bda, 251);
-
-			// Переход на 2 Мбит/с (если в ПК адаптер Bluetooth 5.0+)
-			esp_err_t ret = esp_ble_gap_set_preferred_phy(
-				param->connect.remote_bda,       // MAC-адрес подключенного устройства
-				ESP_BLE_GAP_PHY_OPTIONS_NO_PREF, // Использовать заданные маски TX/RX
-				ESP_BLE_GAP_PHY_2M_PREF_MASK,    // Предпочтительный TX: 2M
-				ESP_BLE_GAP_PHY_2M_PREF_MASK,    // Предпочтительный RX: 2M
-				ESP_BLE_GAP_PHY_OPTIONS_NO_PREF  // Опции кодирования (нужны только для Coded PHY)
-			);
-			if (ret != ESP_OK) {
-				ESP_LOGE("BLE", "Set preferred PHY failed: %s", esp_err_to_name(ret));
+			conn_params_retry_count = 0;
+			phy_retry_count = 0;
+			
+			if (!conn_params_suitable(param->connect.conn_params.interval, param->connect.conn_params.latency)) {
+				if (conn_params_timer != NULL) {
+					esp_timer_stop(conn_params_timer);
+					esp_timer_start_once(conn_params_timer, CONN_PARAMS_DELAY_US);
+				} else {
+					conn_params_timer_cb(NULL);
+				}
 			}
 
     	    spp_conn_id = param->connect.conn_id;
     	    spp_gatts_if = gatts_if;
-			ble_max_data_size = BLE_ATT_DATA_MIN_SIZE;
 
-    	    //is_connected = true;
-    	    xEventGroupSetBits(s_ble_event_group, BLE_CONNECTED_BIT);
+    	    atomic_fetch_add(&ble_tx_session, 1);
+            xEventGroupSetBits(s_ble_event_group, BLE_CONNECTED_BIT);
+            link_read_phy();
             // start security connect with peer device when receive the connect event sent by the master
-            esp_ble_set_encryption(param->connect.remote_bda, ESP_BLE_SEC_ENCRYPT_MITM);
+            esp_err_t ret = esp_ble_set_encryption(conn_params.bda, ESP_BLE_SEC_ENCRYPT_MITM);
+			if (ret != ESP_OK) {
+				ESP_LOGE(TAG, "Set BLE security failed: %s", esp_err_to_name(ret));
+			}
             break;
         case ESP_GATTS_DISCONNECT_EVT:
 			// Error 61 (0x3d) means "CONNECTION TERMINATED DUE TO MIC FAILURE". 
 			// The Message Integrity Check (MIC) is a 4-bytes extra field added to the BLE packet when encryption is enabled. 
             ESP_LOGW(TAG, "ESP_GATTS_DISCONNECT_EVT, disconnect reason 0x%x", param->disconnect.reason);
 
-            //is_connected = false;
-			xEventGroupClearBits(s_ble_event_group, BLE_CONNECTED_BIT);
-			xEventGroupClearBits(s_ble_event_group, BLE_CONGEST_BIT);
-			notify_connection_closed(DEV_BLE);
-			xQueueReset(*xBle_TX_Queue);
+			if (conn_params_timer != NULL) {
+				esp_timer_stop(conn_params_timer);
+			}
+			if (phy_timer != NULL) {
+				esp_timer_stop(phy_timer);
+			}
 
-			wifi_network_restart();
-        	config_server_restart();
+			xEventGroupClearBits(s_ble_event_group, BLE_CONNECTED_BIT | BLE_CONGEST_BIT);
+			link_reset(NULL);
+            notify_connection_closed(DEV_BLE);
+
             // start advertising again when missing the connect
-			start_advertising();
+			if (!atomic_load(&ble_stopping)) {
+				start_advertising();
+			}
             break;
         case ESP_GATTS_OPEN_EVT:
             break;
@@ -777,108 +994,107 @@ static void gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_
     } while (0);
 }
 
-
-static void ble_task(void *pvParameters)
+static void ble_disconnect()
 {
-	uint8_t* ble_send_buf = malloc(BLE_ATT_DATA_MAX_SIZE + 3); // no need to clear since task runs forever
-	uint32_t ble_send_buf_len = 0;
-
-	xdev_buffer tx_buffer;
-
-	while (true) {
-
-		if (!ble_connected()) {
-			ble_send_buf_len = 0;
-		}
-
-		xEventGroupWaitBits(s_ble_event_group,
-							BLE_CONNECTED_BIT,
-							pdFALSE,
-							pdFALSE,
-							portMAX_DELAY);
-
-		if (!ble_tx_ready()) {
-			vTaskDelay(pdMS_TO_TICKS(1));
-			continue;
-		}
-
-		uint16_t free_packet = esp_ble_get_cur_sendable_packets_num(spp_conn_id);
-		if (free_packet == 0) {
-			vTaskDelay(pdMS_TO_TICKS(1));
-			continue;
-		}
-
-		const int rx_size = elm327_rx_queue_size(xBle_RX_Queue);
-		if (rx_size >= 0) {
-			char *buff = (char*) ble_send_buf;
-			sprintf(buff, "WAIT_%d\r", rx_size);
-			ble_send(ble_send_buf, strlen(buff), IDX_VALUE_COMM_RX);
-			continue;
-		}
-
-		const uint16_t cur_max_data_size = ble_max_data_size;
-
-		while(xQueuePeek(*xBle_TX_Queue, &tx_buffer, pdMS_TO_TICKS(ble_send_buf_len == 0 ? 4 : 1)))
-		{
-			// figure out how many packets are needed to send this tx_buffer
-			int num_req_packets = ((ble_send_buf_len + tx_buffer.usLen) / cur_max_data_size);
-			// Round up. Only part of a packet might be needed and integer math rounds down.
-			if((ble_send_buf_len + tx_buffer.usLen) % cur_max_data_size) {
-				num_req_packets++;
-			}
-
-			if(free_packet < num_req_packets) {
-				// We don't have enough free_packets to send this item
-				break;
-			}
-
-			xQueueReceive(*xBle_TX_Queue, &tx_buffer, 0);
-
-			int tx_buffer_copied = 0;
-			while(tx_buffer_copied < tx_buffer.usLen)
-			{
-				const int ble_send_buf_remaining = cur_max_data_size - ble_send_buf_len;
-				const int tx_buffer_remaining = tx_buffer.usLen - tx_buffer_copied;
-				// only copy bytes that will fit in the ble_send_buf
-				const int copy_len = tx_buffer_remaining >= ble_send_buf_remaining ? ble_send_buf_remaining : tx_buffer_remaining;
-				memcpy(ble_send_buf+ble_send_buf_len, tx_buffer.ucElement+tx_buffer_copied, copy_len);
-				ble_send_buf_len += copy_len;
-				tx_buffer_copied += copy_len;
-
-				// If we have a full ble_send_buf, send it. Otherwise wait to fill it with more bytes,
-				// If there are no more bytes to fill it with, then it will be sent at the end.
-				if(ble_send_buf_len == cur_max_data_size)
-				{
-					ble_send(ble_send_buf, ble_send_buf_len, IDX_VALUE_COMM_RX);
-					ble_send_buf_len = 0;
-					free_packet -= 1;
-
-					if(free_packet == 0 && (tx_buffer.usLen - tx_buffer_copied) > 0)
-					{
-						// We did a computation above to make sure we had a enough
-						// free_packets. If we are down to zero and there are still
-						// bytes to send, then something went wrong
-						ESP_LOGE(TAG, "Ran out of free_packets too soon");
-						break;
-					}
-				}
-			}
-		}
-
-		if(free_packet != 0 && ble_send_buf_len != 0)
-		{
-			ble_send(ble_send_buf, ble_send_buf_len, IDX_VALUE_COMM_RX);
-			ble_send_buf_len = 0;
+	if (ble_connected()) {
+		const esp_err_t ret = esp_ble_gap_disconnect(conn_params.bda);
+		if (ret == ESP_OK) {
+			ESP_LOGI(TAG, "esp_ble_gap_disconnect() done");
+		} else {
+			ESP_LOGW(TAG, "esp_ble_gap_disconnect() failed: %s", esp_err_to_name(ret));
 		}
 	}
 }
 
-bool ble_connected()
+
+// One retained queue item and one pending notification. Only the TX task
+// owns this state. Retrying a rejected submission must reuse identical bytes.
+typedef struct {
+    xdev_buffer item;
+    size_t pos;
+    uint16_t len;
+    uint8_t bytes[BLE_TX_CHUNK_LIMIT];
+} ble_tx_state_t;
+
+static bool ble_stage(ble_tx_state_t *s, uint16_t limit)
 {
-	if (s_ble_event_group != NULL) {
-		return (xEventGroupGetBits(s_ble_event_group) & BLE_CONNECTED_BIT) == BLE_CONNECTED_BIT;
-	}
-	return false;
+    if (s->len) return true;
+    if (s->pos == (size_t)s->item.usLen) {
+        // This call advances ELM's WAIT counter even if there is no TX data.
+        int n = elm327_rx_queue_size(xBle_RX_Queue);
+        if (n >= 0) {
+            int written = snprintf((char *)s->bytes, sizeof(s->bytes), "WAIT_%d\r", n);
+            if (written > 0 && written <= limit) {
+                s->len = (uint16_t)written;
+                return true;
+            }
+        }
+    }
+
+    while (s->len < limit) {
+        if (s->pos == (size_t)s->item.usLen) {
+            // Keep the 4 ms idle poll for UDS. Never delay a partial response.
+            if (xQueueReceive(*xBle_TX_Queue, &s->item,
+                              s->len ? 0 : pdMS_TO_TICKS(4)) != pdTRUE) break;
+            s->pos = 0;
+            if (s->item.usLen <= 0 ||
+                (size_t)s->item.usLen > sizeof(s->item.ucElement)) {
+                ESP_LOGE(TAG, "Invalid BLE TX length %d", s->item.usLen);
+                s->item.usLen = 0;
+                break;
+            }
+        }
+        size_t count = (size_t)s->item.usLen - s->pos;
+        size_t space = limit - s->len;
+        if (count > space) count = space;
+        memcpy(s->bytes + s->len, s->item.ucElement + s->pos, count);
+        s->pos += count;
+        s->len += count;
+    }
+    return s->len != 0;
+}
+
+static void ble_task(void *pvParameters)
+{
+    (void)pvParameters;
+    static ble_tx_state_t state;
+    unsigned session = 0;
+    unsigned failures = 0;
+    bool aborted = false;
+    for (;;) {
+        xEventGroupWaitBits(s_ble_event_group, BLE_CONNECTED_BIT,
+                            pdFALSE, pdFALSE, portMAX_DELAY);
+        unsigned current = atomic_load(&ble_tx_session);
+        if (session != current) {
+            session = current;
+            state.len = state.pos = state.item.usLen = 0;
+            failures = 0;
+            aborted = false;
+        }
+        if (aborted) {
+            vTaskDelay(pdMS_TO_TICKS(20));
+            continue;
+        }
+        if (!ble_tx_ready() || !esp_ble_get_cur_sendable_packets_num(spp_conn_id)) {
+            vTaskDelay(pdMS_TO_TICKS(1));
+            continue;
+        }
+        if (!ble_stage(&state, atomic_load(&ble_max_data_size))) continue;
+        // A queue wait may have spanned disconnection or congestion.
+        if (session != atomic_load(&ble_tx_session) || !ble_tx_ready()) continue;
+        esp_err_t err = ble_send(state.bytes, state.len, IDX_VALUE_COMM_RX);
+        if (err == ESP_OK) {
+            state.len = 0;
+            failures = 0;
+        } else {
+            if (ble_tx_ready() && ++failures >= 16) {
+                ESP_LOGE(TAG, "BLE TX aborted after repeated failures: %d", err);
+                aborted = true;
+                ble_disconnect();
+            }
+            vTaskDelay(pdMS_TO_TICKS(1));
+        }
+    }
 }
 
 void ble_init(QueueHandle_t *xTXp_Queue, QueueHandle_t *xRXp_Queue, uint32_t passkey, char* uid)
@@ -886,11 +1102,17 @@ void ble_init(QueueHandle_t *xTXp_Queue, QueueHandle_t *xRXp_Queue, uint32_t pas
 	static uint32_t ble_pass_key = 0;
 	esp_err_t ret;
 
+	atomic_store(&ble_stopping, false);
+
 	if(dev_name[0] == 0)
 	{
-		strcpy((char*)dev_name, uid);
-		ble_pass_key = passkey;
-		ESP_LOGW(TAG, "ble passkey: %lu", ble_pass_key);
+		if (!uid || !*uid || strlen(uid) >= sizeof(dev_name)) {
+            ESP_LOGE(TAG, "Invalid BLE device name");
+            return;
+        }
+        memcpy(dev_name, uid, strlen(uid) + 1);
+		ble_pass_key = generate_passkey(passkey);
+		
 	}
 
 	if(xBle_TX_Queue == NULL)
@@ -907,48 +1129,66 @@ void ble_init(QueueHandle_t *xTXp_Queue, QueueHandle_t *xRXp_Queue, uint32_t pas
 		s_ble_event_group = xEventGroupCreate();
 	}
 
-	xEventGroupClearBits(s_ble_event_group, BLE_CONNECTED_BIT);
-	xEventGroupClearBits(s_ble_event_group, BLE_CONGEST_BIT);
+	if (conn_params_timer == NULL) {
+		const esp_timer_create_args_t timer_args = {
+			.callback = &conn_params_timer_cb,
+			.arg = NULL,
+			.dispatch_method = ESP_TIMER_TASK,
+			.name = "conn_params_timer"
+		};
+		ESP_ERROR_CHECK(esp_timer_create(&timer_args, &conn_params_timer));
+	}
+
+	if (phy_timer == NULL) {
+		const esp_timer_create_args_t timer_args = {
+			.callback = &phy_timer_cb,
+			.arg = NULL,
+			.dispatch_method = ESP_TIMER_TASK,
+			.name = "phy_timer"
+		};
+		ESP_ERROR_CHECK(esp_timer_create(&timer_args, &phy_timer));
+	}
+
+	xEventGroupClearBits(s_ble_event_group, BLE_CONNECTED_BIT | BLE_CONGEST_BIT);
 //	ESP_ERROR_CHECK(esp_bt_controller_mem_release(ESP_BT_MODE_BLE));
 
 	esp_bt_controller_config_t bt_cfg = BT_CONTROLLER_INIT_CONFIG_DEFAULT();
 	ret = esp_bt_controller_init(&bt_cfg);
-	if (ret) {
-		ESP_LOGE(TAG, "%s init controller failed: %s", __func__, esp_err_to_name(ret));
+	if (ret != ESP_OK) {
+		ESP_LOGE(TAG, "esp_bt_controller_init failed: %s", esp_err_to_name(ret));
 		return;
 	}
 	ret = esp_bt_controller_enable(ESP_BT_MODE_BLE);
-	if (ret) {
-		ESP_LOGE(TAG, "%s enable controller failed: %s", __func__, esp_err_to_name(ret));
+	if (ret != ESP_OK) {
+		ESP_LOGE(TAG, "esp_bt_controller_enable failed: %s", esp_err_to_name(ret));
 		return;
 	}
 
-	ESP_LOGI(TAG, "%s init bluetooth", __func__);
 	esp_bluedroid_config_t cfg = BT_BLUEDROID_INIT_CONFIG_DEFAULT();
 	ret = esp_bluedroid_init_with_cfg(&cfg);
-	if (ret) {
-		ESP_LOGE(TAG, "%s init bluetooth failed: %s", __func__, esp_err_to_name(ret));
+	if (ret != ESP_OK) {
+		ESP_LOGE(TAG, "esp_bluedroid_init_with_cfg failed: %s", esp_err_to_name(ret));
 		return;
 	}
 	ret = esp_bluedroid_enable();
-	if (ret) {
-		ESP_LOGE(TAG, "%s enable bluetooth failed: %s", __func__, esp_err_to_name(ret));
+	if (ret != ESP_OK) {
+		ESP_LOGE(TAG, "esp_bluedroid_enable failed: %s", esp_err_to_name(ret));
 		return;
 	}
 
 	ret = esp_ble_gatts_register_callback(gatts_event_handler);
-	if (ret){
-		ESP_LOGE(TAG, "gatts register error, error code = %x", ret);
+	if (ret != ESP_OK) {
+		ESP_LOGE(TAG, "esp_ble_gatts_register_callback(gatts) failed: %s", esp_err_to_name(ret));
 		return;
 	}
 	ret = esp_ble_gap_register_callback(gap_event_handler);
-	if (ret){
-		ESP_LOGE(TAG, "gap register error, error code = %x", ret);
+	if (ret != ESP_OK) {
+		ESP_LOGE(TAG, "esp_ble_gap_register_callback(gap) failed: %s", esp_err_to_name(ret));
 		return;
 	}
 	ret = esp_ble_gatts_app_register(ESP_HEART_RATE_APP_ID);
-	if (ret){
-		ESP_LOGE(TAG, "gatts app register error, error code = %x", ret);
+	if (ret != ESP_OK) {
+		ESP_LOGE(TAG, "esp_ble_gatts_app_register(HEART_RATE) failed: %s", esp_err_to_name(ret));
 		return;
 	}
 
@@ -964,9 +1204,9 @@ void ble_init(QueueHandle_t *xTXp_Queue, QueueHandle_t *xRXp_Queue, uint32_t pas
 	// - Carscanner on Android: this value is not sent back. And based on
 	//   experimentation the message length is capped at 20 bytes which is
 	//   consistent with the default MTU setting of 23.
-    esp_err_t local_mtu_ret = esp_ble_gatt_set_local_mtu(517);
-    if (local_mtu_ret){
-        ESP_LOGE(TAG, "set local  MTU failed, error code = %x", local_mtu_ret);
+    ret = esp_ble_gatt_set_local_mtu(BLE_LOCAL_MTU);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "esp_ble_gatt_set_local_mtu failed: %s", esp_err_to_name(ret));
     }
 	/* set the security iocap & auth_req & key size & init key response key parameters to the stack*/
 	esp_ble_auth_req_t auth_req = ESP_LE_AUTH_REQ_SC_MITM_BOND;     //bonding with peer device after authentication
@@ -977,31 +1217,64 @@ void ble_init(QueueHandle_t *xTXp_Queue, QueueHandle_t *xRXp_Queue, uint32_t pas
 	uint8_t auth_option = ESP_BLE_ONLY_ACCEPT_SPECIFIED_AUTH_DISABLE;
 	uint8_t oob_support = ESP_BLE_OOB_DISABLE;
 
-	esp_ble_gap_set_security_param(ESP_BLE_SM_CLEAR_STATIC_PASSKEY, &ble_pass_key, sizeof(uint32_t));
-	esp_ble_gap_set_security_param(ESP_BLE_SM_SET_STATIC_PASSKEY, &ble_pass_key, sizeof(uint32_t));
-	esp_ble_gap_set_security_param(ESP_BLE_SM_AUTHEN_REQ_MODE, &auth_req, sizeof(uint8_t));
-	esp_ble_gap_set_security_param(ESP_BLE_SM_IOCAP_MODE, &iocap, sizeof(uint8_t));
-	esp_ble_gap_set_security_param(ESP_BLE_SM_MAX_KEY_SIZE, &key_size, sizeof(uint8_t));
-	esp_ble_gap_set_security_param(ESP_BLE_SM_ONLY_ACCEPT_SPECIFIED_SEC_AUTH, &auth_option, sizeof(uint8_t));
-	esp_ble_gap_set_security_param(ESP_BLE_SM_OOB_SUPPORT, &oob_support, sizeof(uint8_t));
+	ret = esp_ble_gap_set_security_param(ESP_BLE_SM_CLEAR_STATIC_PASSKEY, &ble_pass_key, sizeof(uint32_t));
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "esp_ble_gap_set_security_param(BLE_SM_CLEAR_STATIC_PASSKEY) failed: %s", esp_err_to_name(ret));
+    }
+	ret = esp_ble_gap_set_security_param(ESP_BLE_SM_SET_STATIC_PASSKEY, &ble_pass_key, sizeof(uint32_t));
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "esp_ble_gap_set_security_param(BLE_SM_SET_STATIC_PASSKEY) failed: %s", esp_err_to_name(ret));
+    }
+	ret = esp_ble_gap_set_security_param(ESP_BLE_SM_AUTHEN_REQ_MODE, &auth_req, sizeof(uint8_t));
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "esp_ble_gap_set_security_param(BLE_SM_AUTHEN_REQ_MODE) failed: %s", esp_err_to_name(ret));
+    }
+	ret = esp_ble_gap_set_security_param(ESP_BLE_SM_IOCAP_MODE, &iocap, sizeof(uint8_t));
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "esp_ble_gap_set_security_param(BLE_SM_IOCAP_MODE) failed: %s", esp_err_to_name(ret));
+    }
+	ret = esp_ble_gap_set_security_param(ESP_BLE_SM_MAX_KEY_SIZE, &key_size, sizeof(uint8_t));
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "esp_ble_gap_set_security_param(BLE_SM_MAX_KEY_SIZE) failed: %s", esp_err_to_name(ret));
+    }
+	ret = esp_ble_gap_set_security_param(ESP_BLE_SM_ONLY_ACCEPT_SPECIFIED_SEC_AUTH, &auth_option, sizeof(uint8_t));
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "esp_ble_gap_set_security_param(BLE_SM_ONLY_ACCEPT_SPECIFIED_SEC_AUTH) failed: %s", esp_err_to_name(ret));
+    }
+	ret = esp_ble_gap_set_security_param(ESP_BLE_SM_OOB_SUPPORT, &oob_support, sizeof(uint8_t));
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "esp_ble_gap_set_security_param(BLE_SM_OOB_SUPPORT) failed: %s", esp_err_to_name(ret));
+    }
+
 	/* If your BLE device acts as a Slave, the init_key means you hope which types of key of the master should distribute to you,
 	and the response key means which key you can distribute to the master;
 	If your BLE device acts as a master, the response key means you hope which types of key of the slave should distribute to you,
 	and the init key means which key you can distribute to the slave. */
-	esp_ble_gap_set_security_param(ESP_BLE_SM_SET_INIT_KEY, &init_key, sizeof(uint8_t));
-	esp_ble_gap_set_security_param(ESP_BLE_SM_SET_RSP_KEY, &rsp_key, sizeof(uint8_t));
+	ret = esp_ble_gap_set_security_param(ESP_BLE_SM_SET_INIT_KEY, &init_key, sizeof(uint8_t));
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "esp_ble_gap_set_security_param(BLE_SM_SET_INIT_KEY) failed: %s", esp_err_to_name(ret));
+    }
+	ret = esp_ble_gap_set_security_param(ESP_BLE_SM_SET_RSP_KEY, &rsp_key, sizeof(uint8_t));
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "esp_ble_gap_set_security_param(BLE_SM_SET_RSP_KEY) failed: %s", esp_err_to_name(ret));
+    }
 
-	if(xble_handle == NULL)
-	{
+	if (xble_handle == NULL) {
 		xTaskCreate(ble_task, "ble_task", 1024*3, NULL, 5, &xble_handle);
 	}
-
-//    esp_log_level_set(TAG, ESP_LOG_NONE);
 }
 
 void ble_disable(void)
 {
+	atomic_store(&ble_stopping, true);
+
+	ESP_LOGW(TAG, "disable ble");
+
 	ble_disconnect();
+
+	vTaskDelay(pdMS_TO_TICKS(30));
+	xEventGroupClearBits(s_ble_event_group, BLE_CONNECTED_BIT | BLE_CONGEST_BIT);
+
 	esp_bluedroid_disable();
 	esp_bluedroid_deinit();
 	esp_bt_controller_disable();
@@ -1009,18 +1282,30 @@ void ble_disable(void)
 }
 void ble_enable(void)
 {
-	ble_init(0,0,0,0);
-//	esp_bluedroid_enable();
+	if (atomic_load(&ble_stopping)) {
+		ESP_LOGW(TAG, "enable ble");
+		ble_init(0,0,0,0);
+	} else {
+		ESP_LOGW(TAG, "ble already enabled");
+	}
 }
 
-void ble_disconnect()
+void ble_protocol_info(char *info, const size_t max_size)
 {
-	if (ble_connected()) {
-		const esp_err_t status = esp_ble_gap_disconnect(conn_params.bda);
-		if (status == ESP_OK) {
-			ESP_LOGI(TAG, "esp_ble_gap_disconnect() done");
-		} else {
-			ESP_LOGW(TAG, "esp_ble_gap_disconnect() fails: %d", status);
-		}
-	}
+    if (!info || !max_size) return;
+    portENTER_CRITICAL(&link_lock);
+    const ble_link_info_t v = link_info;
+    const unsigned chunk = atomic_load(&ble_max_data_size);
+    portEXIT_CRITICAL(&link_lock);
+
+    char tx[6] = "?", rx[6] = "?";
+    if (v.tx_dle) snprintf(tx, sizeof(tx), "%u", (unsigned)v.tx_dle);
+    if (v.rx_dle) snprintf(rx, sizeof(rx), "%u", (unsigned)v.rx_dle);
+    snprintf(info, max_size,
+             "BLE:interval=%u.%02ums,latency=%u,timeout=%ums,\n"
+             "mtu=%u,tx_chunk=%u,tx_phy=%s,rx_phy=%s,\n"
+             "tx_dle=%s,rx_dle=%s_",
+             BLE_MS_ARGS(v.conn.interval), (unsigned)v.conn.latency,
+             (unsigned)v.conn.timeout * 10U, (unsigned)v.mtu, chunk,
+             link_phy_name(v.tx_phy), link_phy_name(v.rx_phy), tx, rx);
 }

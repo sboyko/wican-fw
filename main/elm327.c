@@ -237,7 +237,7 @@ static unsigned int elm327_parse_hex_str(const char *str, int len)
 
 static void elm327_fill_data_from_hex_str(const char *str, uint8_t *data, int data_length)
 {
-	assert(strlen(str) >= data_length * 2);
+	assert(strlen(str) > data_length * 2);
 
 	for (int i = 0, in = strlen(str); i < data_length && i * 2 + 1 < in; i++) {
 		data[i] = (elm327_parse_hex_char(str[i*2]) << 4) + (elm327_parse_hex_char(str[i*2 + 1]));
@@ -1478,6 +1478,10 @@ static void elm327_comm_send(const char *cmd, const size_t cmd_len, QueueHandle_
 			recvCount += xsend_buffer.usLen;
 
 			for (int i = 0; i < xsend_buffer.usLen; ++i) {
+				if (offset + 3 > sizeof(rsp)) {
+					elm327_response(rsp, 0, q);
+					offset = 0;
+				}
 				offset += sprintf(rsp + offset, "%02X", xsend_buffer.ucElement[i + data_offset]);
 			}
 		}
@@ -1494,6 +1498,10 @@ static void elm327_comm_send(const char *cmd, const size_t cmd_len, QueueHandle_
 			notify_recv_status();
 
 			for (int i = 0; i < xsend_buffer.usLen; ++i) {
+				if (offset + 3 > sizeof(rsp)) {
+					elm327_response(rsp, 0, q);
+					offset = 0;
+				}
 				offset += sprintf(rsp + offset, "%02X", xsend_buffer.ucElement[i]);
 			}
 		}
@@ -1941,7 +1949,7 @@ void elm327_process_cmd(const uint8_t *buf, const uint8_t len, QueueHandle_t *q,
 
 	for(int i = 0; i < len; i++)
 	{
-		assert(cmd_buffer_len + 1 < sizeof(cmd_buffer));
+		assert(cmd_buffer_len < sizeof(cmd_buffer));
 
 		if((buf[i] == '\r' && cmd_buffer_len > 0) || cmd_buffer_len + 1 >= sizeof(cmd_buffer))
 		{
@@ -1990,11 +1998,18 @@ void elm327_process_cmd(const uint8_t *buf, const uint8_t len, QueueHandle_t *q,
 						char *ret_ptr = elm327_commands[j].command_interpreter(&cmd_buffer[2]);
 						if(ret_ptr != 0)
 						{
-							strcat(cmd_response, ret_ptr);
-							if (!strncmp(cmd_buffer+2, "ws", 2)) {
-								fillDeviceInformation(cmd_response + strlen(cmd_response));
-							}
 							cmd_found_flag = 1;
+
+							if (!strncmp(cmd_buffer+2, "ws", 2)) {
+								strcat(cmd_response, ret_ptr);
+								fillDeviceInformation(cmd_response + strlen(cmd_response));
+							} else if (!strncmp(cmd_buffer+2, "sp", 2)) {
+								fill_protocol_info(cmd_response, sizeof(cmd_response) - 10);
+								strcat(cmd_response, ret_ptr);
+							} else {
+								strcat(cmd_response, ret_ptr);
+							}
+
 							ESP_LOGI(TAG, "cmd: %s, rsp: %s", elm327_commands[j].command, cmd_response);
 							break;
 						}

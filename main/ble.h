@@ -18,12 +18,10 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
-#ifndef __BLE_H__
-#define __BLE_H__
+#pragma once
 
 void ble_init(QueueHandle_t *xTXp_Queue, QueueHandle_t *xRXp_Queue, uint32_t passkey, char* uid);
-void ble_disconnect();
-bool ble_connected(void);
 void ble_disable(void);
 void ble_enable(void);
-#endif
+
+void ble_protocol_info(char* info, const size_t max_size);

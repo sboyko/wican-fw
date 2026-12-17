@@ -6,7 +6,6 @@
 #include "wican_settings.h"
 #include "wican_commands.h"
 #include "esp_log_wican.h"
-#include "ble.h"
 #include "can.h"
 #include "config_server.h"
 #include "aes_gcm.h"
@@ -21,15 +20,6 @@ static esp_ota_handle_t ota_update_handle = 0; // set by esp_ota_begin(), must b
 */
 static esp_err_t startOta(const size_t image_size, char* const response)
 {
-	if((settings_get_int(CFG_WIC_HSI) & WIC_HSI_BLE) == WIC_HSI_BLE) {
-		ble_disable();
-	}
-
-	if ((settings_get_int(CFG_WIC_HSI) & (WIC_HSI_WIFI | WIC_HSI_WEB)) != 0) {
-		config_server_stop();
-		//wifi_network_deinit();
-	}
-
 	can_disable();
 
 	ESP_LOGI(TAG, "Starting OTA");
@@ -142,6 +132,11 @@ static int dispatchSetting(
 	}
 
 	case CMD_SETTING_GET: {
+		const char *nul = memchr(data, '\0', data_len + 1);
+		if (nul == NULL) {
+			strcat(response, "Data_malformed");
+			return ESP_FAIL;
+		}
 		const char* setting_name = (const char*)data;
 
 		const int result_len = settings_get_by_name(setting_name, response, response_len);
@@ -154,8 +149,19 @@ static int dispatchSetting(
 	}
 
 	case CMD_SETTING_SET: {
+		const char *nul = memchr(data, '\0', data_len);
+		if (nul == NULL) {
+			strcat(response, "Data_malformed");
+			return ESP_FAIL;
+		}
 		const char* setting_name = (const char*)data;
-		const char* setting_value = strchr(setting_name, '\0') + 1;
+
+		const size_t value_offset = (nul - setting_name) + 1;
+		if (value_offset > data_len || memchr(nul + 1, '\0', data_len - value_offset + 1) == NULL) {
+			strcat(response, "Data_malformed");
+			return ESP_FAIL;
+		}
+		const char* setting_value = nul + 1;
 
 		if (settings_set_by_name(setting_name, setting_value) != ESP_OK) {
 			strcat(response, "failed_set_");
@@ -204,7 +210,7 @@ static int dispatchSetting(
 			return ESP_FAIL;
 		}
 
-		((char*)data)[17] = 0;
+		((char*)data)[16] = 0;
 		ret = settings_set_by_name("ws_uin", (const char*)data);
 		if (ret != ESP_OK) {
 			strcat(response, "failed_uin_");
@@ -308,12 +314,17 @@ void wican_commands_process(
 		return;
 	}
 
-	static const size_t CMD_PDU_MAX_SIZE = 233;
-	uint8_t* data = malloc(CMD_PDU_MAX_SIZE);
-	char* outdata = malloc(CMD_PDU_MAX_SIZE);
+	static const size_t CMD_PDU_MAX_SIZE = 232;
+	uint8_t* data = malloc(CMD_PDU_MAX_SIZE + 12 + 16); // for aes_gcm_encrypt()
+	char* outdata = malloc(CMD_PDU_MAX_SIZE + 1);
 	bool processed = false;
 
 	while (true) {
+		if (data == NULL || outdata == NULL) {
+			strcat(response, "Heap_alloc");
+			break;
+		}
+
 		const int data_len = aes_gcm_decrypt(cipherdata, cipherdata_len, data, response);
 		if (data_len < 0) {
 			break;
@@ -333,11 +344,11 @@ void wican_commands_process(
 		}
 
 		outdata[0] = 0;
-		const int reply_len = dispatchSetting(cmd, data + 4, data_len - 4, outdata, CMD_PDU_MAX_SIZE - 1, send_to_host, q);
+		const int reply_len = dispatchSetting(cmd, data + 4, data_len - 4, outdata, CMD_PDU_MAX_SIZE, send_to_host, q);
 
 		if (reply_len < 0) { // error text
 			strcat(response, outdata);
-		} else if (reply_len > CMD_PDU_MAX_SIZE - 1) { // plain text
+		} else if (reply_len > CMD_PDU_MAX_SIZE) { // plain text
 			strcpy(response, outdata);
 			processed = true;
 		} else { // reply for enciphering
@@ -356,10 +367,14 @@ void wican_commands_process(
 		break;
 	}
 
-	mbedtls_platform_zeroize(data, CMD_PDU_MAX_SIZE);
-	free(data);
-	mbedtls_platform_zeroize(outdata, CMD_PDU_MAX_SIZE);
-	free(outdata);
+	if (data != NULL) {
+		mbedtls_platform_zeroize(data, CMD_PDU_MAX_SIZE);
+		free(data);
+	}
+	if (outdata != NULL) {
+		mbedtls_platform_zeroize(outdata, CMD_PDU_MAX_SIZE);
+		free(outdata);
+	}
 
 	if (processed) {
 		g_command_counter += 1;

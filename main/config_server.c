@@ -554,7 +554,6 @@ static esp_err_t ws_handler(httpd_req_t *req)
 //        ESP_LOGI(TAG, "Handshake done, the new connection was opened");
         rsp_arg.hd = req->handle;
         rsp_arg.fd = httpd_req_to_sockfd(req);
-//        tcp_server_suspend();
 //        vTaskResume(ws_tx_task_handle);
         xEventGroupSetBits( xServerEventGroup, WS_HANDLER_CONNECTED_BIT );
         return ESP_OK;
@@ -1458,7 +1457,6 @@ static void ws_tx_task(void *pvParameters)
 			esp_err_t ret = httpd_ws_send_frame_async(rsp_arg.hd, rsp_arg.fd, &ws_pkt);
 			if (ret != ESP_OK)
 			{
-	//	    	tcp_server_resume();
 				xEventGroupClearBits( xServerEventGroup, WS_HANDLER_CONNECTED_BIT );
 	//	    	vTaskSuspend( NULL );
 
@@ -1597,7 +1595,7 @@ static bool ws_server_authenticate(esp_websocket_client_handle_t client, const c
 	const uint64_t timestamp = strtoull((const char*) digest, NULL, 10);
 
 	// init 'jwt.name'
-	fill_adapter_name((char*)digest);
+	fill_adapter_name((char*)digest, sizeof(digest));
 	
 	char* authBuff = malloc(JWT_SERILIZED_MAX_SIZE);
 

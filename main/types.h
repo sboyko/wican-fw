@@ -28,7 +28,9 @@ typedef enum
 	DEV_WIFI = 0,
 	DEV_WIFI_WS,
 	DEV_BLE,
-	DEV_UART
+	DEV_UART,
+
+	DEV_NONE = 100,
 } dev_channel_t;
 
 typedef struct __xdev_buffer
@@ -53,4 +55,11 @@ void notify_connection_closed(const dev_channel_t channel);
 
 // Fills adapter name for BLE and Wifi_AP.
 // Adapter name format is 'WiC_<config_server_get_wic_name()>.<MAC_address>' (i.e. 'WiC_MyName.562e5fd68549').
-void fill_adapter_name(char* name);
+void fill_adapter_name(char* name, const size_t max_size);
+
+// Fills information about currently active protocol
+void fill_protocol_info(char* info, const size_t max_size);
+
+// Generate passkey (Ble and WiFi) based on device MAC address
+uint32_t generate_passkey(const uint32_t passkeySalt);
+

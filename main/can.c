@@ -61,7 +61,7 @@ static can_cfg_t can_cfg;
 	.mode = op_mode, .tx_io = tx_io_num, .rx_io = rx_io_num,        \
 	.clkout_io = TWAI_IO_UNUSED, .bus_off_io = TWAI_IO_UNUSED,      \
 	.tx_queue_len = TX_QUEUE_LENGTH, .rx_queue_len = RX_QUEUE_LENGTH,                          \
-	.alerts_enabled = TWAI_ALERT_TX_SUCCESS,  .clkout_divider = 0,        \
+	.alerts_enabled = TWAI_ALERT_TX_SUCCESS | TWAI_ALERT_BUS_OFF,  .clkout_divider = 0,        \
 	.intr_flags = ESP_INTR_FLAG_LEVEL1}
 
 static const twai_general_config_t g_config_normal = TWAI_GENERAL_CONFIG_DEFAULT_V2xx(0, CAN_TX_GPIO_NUM, CAN_RX_GPIO_NUM, TWAI_MODE_NORMAL);
@@ -99,6 +99,8 @@ void can_enable(void)
 		return;
 	}
 
+	ESP_LOGW(TAG, "can_enabling..");
+
 	gpio_set_level(CAN_STDBY_GPIO_NUM, 0);
 	twai_timing_config_t *t_config;
 	t_config = (twai_timing_config_t *)&twai_timing_config[datarate];
@@ -132,6 +134,8 @@ void can_disable(void)
 	if (can_cfg.bus_state == OFF_BUS) {
 		return;
 	}
+
+	ESP_LOGW(TAG, "can_disabling..");
 
 	can_cfg.bus_state = OFF_BUS;
 	can_block();
@@ -170,15 +174,6 @@ uint8_t can_is_silent(void)
 {
 	return can_cfg.silent;
 }
-void can_set_auto_retransmit(uint8_t flag)
-{
-	if(can_cfg.bus_state == ON_BUS)
-	{
-		return;
-	}
-
-//	auto_retransmit = flag;
-}
 
 void can_set_filter(uint32_t f)
 {
@@ -199,12 +194,14 @@ void can_set_mask(uint32_t m)
 	can_cfg.mask = m;
 }
 
-void can_set_bitrate(uint8_t rate)
+void can_set_bitrate(const uint8_t rate)
 {
-	if(can_cfg.bus_state == ON_BUS || can_cfg.auto_bitrate)
-	{
+	if(can_cfg.bus_state == ON_BUS || can_cfg.auto_bitrate) {
 		return;
 	}
+	if (rate >= (sizeof(twai_timing_config) / sizeof(twai_timing_config[0]))) {
+		return;
+	}	
 	datarate = rate;
 }
 uint8_t can_get_bitrate(void)
@@ -245,15 +242,9 @@ void can_init(uint8_t bitrate)
 	}
 	
 	can_cfg.bus_state = OFF_BUS;
+	can_cfg.auto_bitrate = (bitrate == CAN_AUTO ? 1 : 0);
 
-	if(bitrate == CAN_AUTO)
-	{
-		can_cfg.auto_bitrate = 1;
-	}
-	else
-	{
-		can_set_bitrate(bitrate);
-	}
+	can_set_bitrate(bitrate);
 }
 
 
@@ -261,7 +252,6 @@ esp_err_t can_receive(twai_message_t *message, TickType_t ticks_to_wait)
 {
 	esp_err_t ret;
 	static uint32_t rx_error;
-	static uint8_t store_silent_flag = 0;
 	static uint8_t bitrate_found = 1;
 
 	xEventGroupWaitBits(s_can_event_group,
@@ -272,22 +262,12 @@ esp_err_t can_receive(twai_message_t *message, TickType_t ticks_to_wait)
 
 	if(can_cfg.auto_bitrate)
 	{
-		ret = twai_receive(message, 0);
+		ret = twai_receive(message, pdMS_TO_TICKS(10));
 
 		if(ret == ESP_OK)
 		{
 			rx_error = 0;
 			bitrate_found = 1;
-			if(bitrate_found == 0)
-			{
-				bitrate_found = 1;
-				if(store_silent_flag != can_cfg.silent)
-				{
-					can_cfg.silent = store_silent_flag;
-					can_disable();
-					can_enable();
-				}
-			}
 		}
 		else
 		{
@@ -295,7 +275,6 @@ esp_err_t can_receive(twai_message_t *message, TickType_t ticks_to_wait)
 			if(bitrate_found == 1)
 			{
 				bitrate_found = 0;
-				store_silent_flag = can_cfg.silent;
 			}
 
 			if(rx_error >=120)
@@ -339,7 +318,7 @@ esp_err_t can_send(twai_message_t *message, TickType_t ticks_to_wait)
 
 		uint32_t alerts = 0;
 
-		result = twai_read_alerts(&alerts, 30);
+		result = twai_read_alerts(&alerts, pdMS_TO_TICKS(30));
 		if (result == ESP_ERR_TIMEOUT) {
 			return result;
 		}

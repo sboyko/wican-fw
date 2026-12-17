@@ -702,7 +702,10 @@ static void esp_websocket_client_task(void *pv)
             read_select = esp_transport_poll_read(client->transport, 1000); //Poll every 1000ms
             if (read_select < 0) {
                 ESP_LOGE(TAG, "Network error: esp_transport_poll_read() returned %d, errno=%d", read_select, errno);
-                esp_websocket_client_abort_connection(client);
+                if (xSemaphoreTakeRecursive(client->lock, portMAX_DELAY) == pdPASS) {
+                    esp_websocket_client_abort_connection(client);
+                    xSemaphoreGiveRecursive(client->lock);
+                }
             }
         } else if (WEBSOCKET_STATE_WAIT_TIMEOUT == client->state) {
             // waiting for reconnecting...
@@ -867,6 +870,9 @@ static int esp_websocket_client_send_with_opcode(esp_websocket_client_handle_t c
         return ESP_FAIL;
     }
 
+    uint32_t current_opcode = opcode;
+    const uint64_t start_ms = _tick_get_ms();
+
 repeat_send:
     client->ready_to_send = true;
     if (xSemaphoreTakeRecursive(client->lock, timeout) != pdPASS) {
@@ -881,7 +887,6 @@ repeat_send:
         goto unlock_and_return;
     }
 
-    uint32_t current_opcode = opcode;
     while (widx < len || current_opcode) {  // allow for sending "current_opcode" only message with len==0
         if (need_write > client->buffer_size) {
             need_write = client->buffer_size;
@@ -896,9 +901,15 @@ repeat_send:
         if (wlen == 0 && errno == 0) { // just timeout
             ESP_LOGW(TAG, "Network error: esp_transport_write() returned %d, errno=%d (timeout-repeat)", wlen, errno);
 
-            xSemaphoreGiveRecursive(client->lock);
-            vTaskDelay(pdMS_TO_TICKS(4));
-            goto repeat_send;
+            if (_tick_get_ms() - start_ms > timeout) {
+                ESP_LOGE(TAG, "Network error: esp_transport_write() timeout %d ms", (int)timeout);
+                esp_websocket_client_abort_connection(client);
+                goto unlock_and_return;
+            } else {
+                xSemaphoreGiveRecursive(client->lock);
+                vTaskDelay(pdMS_TO_TICKS(4));
+                goto repeat_send;
+            }
         }
 
         if (wlen < 0 || (wlen == 0 && need_write != 0)) {
