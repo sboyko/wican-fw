@@ -18,12 +18,10 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
-#ifndef __WIFI_NETWORK_H__
-#define __WIFI_NETWORK_H__
+#pragma once
 
+void wifi_network_init(); // once from 'main()'
 bool wifi_network_is_connected();
-void wifi_network_init();
-void wifi_network_deinit();
-void wifi_network_restart();
 
-#endif
+void wifi_network_stop();  // periodically from 'ping_pong_task'
+void wifi_network_start(); // periodically from 'ping_pong_task'

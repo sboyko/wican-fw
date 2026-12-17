@@ -28,7 +28,9 @@ typedef enum
 	DEV_WIFI = 0,
 	DEV_WIFI_WS,
 	DEV_BLE,
-	DEV_UART
+	DEV_UART,
+
+	DEV_NONE = 100,
 } dev_channel_t;
 
 typedef struct __xdev_buffer
@@ -38,6 +40,13 @@ typedef struct __xdev_buffer
 	dev_channel_t dev_channel;
 } xdev_buffer;
 
+typedef struct
+{
+	uint8_t usLen;
+	uint8_t ucElement[32];
+} xdev_tx_buffer;
+
+_Static_assert(sizeof(xdev_tx_buffer) == 33, "Unexpected TX queue item size");
 
 // Updates status of recent send() task (both CAN and K-Line).
 // Called from elm327 commands processor.
@@ -53,4 +62,11 @@ void notify_connection_closed(const dev_channel_t channel);
 
 // Fills adapter name for BLE and Wifi_AP.
 // Adapter name format is 'WiC_<config_server_get_wic_name()>.<MAC_address>' (i.e. 'WiC_MyName.562e5fd68549').
-void fill_adapter_name(char* name);
+void fill_adapter_name(char* name, const size_t max_size);
+
+// Fills information about currently active protocol
+void fill_protocol_info(char* info, const size_t max_size);
+
+// Generate passkey (Ble and WiFi) based on device MAC address
+uint32_t generate_passkey(const uint32_t passkeySalt);
+

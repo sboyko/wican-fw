@@ -40,7 +40,7 @@ Disable the Hardware Console Output
 //     ESP_LOG_VERBOSE = 5,    /*!< Bigger chunks of debugging information, or frequent messages which can potentially flood the output. */
 //     ESP_LOG_MAX     = 6,    /*!< Number of levels supported */
 // } esp_log_level_t;
-#define ESP_LOG_MAIN 0
+#define ESP_LOG_MAIN 2
 
 #include <esp_check.h> // implies <esp_log.h>
 #include <esp_system.h>

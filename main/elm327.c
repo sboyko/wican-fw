@@ -124,9 +124,9 @@ static void elm327_set_default_config(bool reset_protocol)
 	if (reset_protocol)
 	{
 		//elm327_config.protocol = '6';
-		elm327_config.bitrate_index = CAN_250K;
+		elm327_config.bitrate_index = CAN_100K;
 		elm327_config.extd = 0;
-		elm327_config.terminal_resistor = 1;
+		elm327_config.terminal_resistor = 0;
 	}
 
 	elm327_config.req_timeout = 0x32; //50 ms
@@ -237,7 +237,7 @@ static unsigned int elm327_parse_hex_str(const char *str, int len)
 
 static void elm327_fill_data_from_hex_str(const char *str, uint8_t *data, int data_length)
 {
-	assert(strlen(str) >= data_length * 2);
+	assert(strlen(str) > data_length * 2);
 
 	for (int i = 0, in = strlen(str); i < data_length && i * 2 + 1 < in; i++) {
 		data[i] = (elm327_parse_hex_char(str[i*2]) << 4) + (elm327_parse_hex_char(str[i*2 + 1]));
@@ -710,6 +710,15 @@ static char* elm327_set_protocol(const char* command_str)
 		ESP_LOGI(TAG, "baud: %d, extd: %d, terminalR: %d", bitrate, extd, terminalR);
 	}
 
+	if (can_is_enabled()
+			&& elm327_config.bitrate_index == bitrate_to_index(bitrate)
+			&& elm327_config.extd == extd
+			&& elm327_config.terminal_resistor == terminalR) {
+
+		ESP_LOGW(TAG, "CAN already OK..");
+		return (char*)ok_str;
+	}
+
 	elm327_config.bitrate_index = bitrate_to_index(bitrate);
 	elm327_config.extd = extd;
 	elm327_config.terminal_resistor = terminalR;
@@ -1029,6 +1038,8 @@ static void elm327_request_wait_answer(uint8_t req_expected_rsp, twai_message_t 
 {
 	TickType_t totalMs = (elm327_config.req_timeout*4.096) / portTICK_PERIOD_MS;
 	const int64_t txtime = esp_timer_get_time();
+	const int response_reset_divider = (settings_get_int(CFG_WIC_HSI) & WIC_HSI_WEB) == WIC_HSI_WEB ? 5 : 10;
+
 	bool rsp_found = false;
 	uint8_t number_of_rsp = 0;
 
@@ -1202,7 +1213,7 @@ static void elm327_request_wait_answer(uint8_t req_expected_rsp, twai_message_t 
 				elm327_response(rsp, 0, queue);
 
 				break;
-			} else if (elm327_config.uds_rps_skip_size == 0 && elapsedMs >= totalMs / 10 && fnHasNewData()) {
+			} else if (elm327_config.uds_rps_skip_size == 0 && elapsedMs >= totalMs / response_reset_divider && fnHasNewData()) {
 				ESP_LOGW(TAG, "response reset by incoming data = %lu ms", elapsedMs);
 				break;
 			}
@@ -1237,6 +1248,7 @@ static void elm327_kline_send(const char *cmd, const size_t cmd_len, QueueHandle
 
 	TickType_t totalMs = (elm327_config.req_timeout*4.096) / portTICK_PERIOD_MS;
 	const int64_t txtime = esp_timer_get_time();
+	const int response_reset_divider = (settings_get_int(CFG_WIC_HSI) & WIC_HSI_WEB) == WIC_HSI_WEB ? 5 : 10;
 
 	xdev_buffer xsend_buffer;
 	int echo_length = (elm327_config.kline_monoline == 1 ? kwp_bytes_count : 0);
@@ -1349,7 +1361,7 @@ static void elm327_kline_send(const char *cmd, const size_t cmd_len, QueueHandle
 				elm327_response(rsp, 0, q);
 
 				break;
-			} else if (elm327_config.uds_rps_skip_size == 0 && elapsedMs >= totalMs / 10 && fnHasNewData()) {
+			} else if (elm327_config.uds_rps_skip_size == 0 && elapsedMs >= totalMs / response_reset_divider && fnHasNewData()) {
 				ESP_LOGW(TAG, "response reset by incoming data = %lu ms", elapsedMs);
 				break;
 			}
@@ -1478,6 +1490,10 @@ static void elm327_comm_send(const char *cmd, const size_t cmd_len, QueueHandle_
 			recvCount += xsend_buffer.usLen;
 
 			for (int i = 0; i < xsend_buffer.usLen; ++i) {
+				if (offset + 3 > sizeof(rsp)) {
+					elm327_response(rsp, 0, q);
+					offset = 0;
+				}
 				offset += sprintf(rsp + offset, "%02X", xsend_buffer.ucElement[i + data_offset]);
 			}
 		}
@@ -1494,6 +1510,10 @@ static void elm327_comm_send(const char *cmd, const size_t cmd_len, QueueHandle_
 			notify_recv_status();
 
 			for (int i = 0; i < xsend_buffer.usLen; ++i) {
+				if (offset + 3 > sizeof(rsp)) {
+					elm327_response(rsp, 0, q);
+					offset = 0;
+				}
 				offset += sprintf(rsp + offset, "%02X", xsend_buffer.ucElement[i]);
 			}
 		}
@@ -1941,7 +1961,7 @@ void elm327_process_cmd(const uint8_t *buf, const uint8_t len, QueueHandle_t *q,
 
 	for(int i = 0; i < len; i++)
 	{
-		assert(cmd_buffer_len + 1 < sizeof(cmd_buffer));
+		assert(cmd_buffer_len < sizeof(cmd_buffer));
 
 		if((buf[i] == '\r' && cmd_buffer_len > 0) || cmd_buffer_len + 1 >= sizeof(cmd_buffer))
 		{
@@ -1990,11 +2010,18 @@ void elm327_process_cmd(const uint8_t *buf, const uint8_t len, QueueHandle_t *q,
 						char *ret_ptr = elm327_commands[j].command_interpreter(&cmd_buffer[2]);
 						if(ret_ptr != 0)
 						{
-							strcat(cmd_response, ret_ptr);
-							if (!strncmp(cmd_buffer+2, "ws", 2)) {
-								fillDeviceInformation(cmd_response + strlen(cmd_response));
-							}
 							cmd_found_flag = 1;
+
+							if (!strncmp(cmd_buffer+2, "ws", 2)) {
+								strcat(cmd_response, ret_ptr);
+								fillDeviceInformation(cmd_response + strlen(cmd_response));
+							} else if (!strncmp(cmd_buffer+2, "sp", 2) && strncmp(cmd_buffer+2, "spc", 3) != 0) {
+								fill_protocol_info(cmd_response, sizeof(cmd_response) - 10);
+								strcat(cmd_response, ret_ptr);
+							} else {
+								strcat(cmd_response, ret_ptr);
+							}
+
 							ESP_LOGI(TAG, "cmd: %s, rsp: %s", elm327_commands[j].command, cmd_response);
 							break;
 						}

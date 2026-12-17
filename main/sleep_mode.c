@@ -482,7 +482,7 @@ static void adc_task(void *pvParameters)
 									}
 									esp_mqtt_client_disconnect(client);
 									vTaskDelay(1000 / portTICK_PERIOD_MS);
-									wifi_network_deinit();
+									wifi_network_stop();
 								}
 							}
 						}
@@ -513,10 +513,10 @@ static void adc_task(void *pvParameters)
 			{
 				ESP_LOGW(TAG, "sleeping");
 				can_disable();
-				wifi_network_deinit();
+				wifi_network_stop();
 				ble_disable();
 				esp_sleep_enable_timer_wakeup(2*1000000);
-				esp_light_sleep_start();;
+				esp_light_sleep_start();
 			}
 			else vTaskDelay(pdMS_TO_TICKS(1000));
     	}

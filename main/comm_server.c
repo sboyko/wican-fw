@@ -21,6 +21,9 @@
 #include <freertos/FreeRTOS.h>
 #include <driver/gpio.h>
 #include <lwip/sockets.h>
+#include <esp_timer.h>
+
+#include <stdatomic.h>
 
 #include "esp_log_wican.h"
 #include "comm_server.h"
@@ -31,20 +34,25 @@
 #define PORT_CLOSED_BIT			BIT0
 #define PORT_OPEN_BIT			BIT1
 
-const static int TCP_BUF_SIZE = CONFIG_LWIP_TCP_MSS; // 1440
-
 static uint32_t server_port = 0;
-static int sock = -1;
+static volatile int sock = -1;
+static atomic_uint tcp_session_id = 0;
 int listen_sock;
 static EventGroupHandle_t xSocketEventGroup;
 static QueueHandle_t *xTX_Queue, *xRX_Queue;
-static SemaphoreHandle_t xTCP_Socket_Semaphore;
 
 static uint8_t udp_enable = 0;
 
 static void tcp_rx_task(void *pvParameters)
 {
-	char* ws_data = malloc(TCP_BUF_SIZE); // no need to clear since task runs forever
+	#define RX_BUF_SIZE  512 //CONFIG_LWIP_TCP_MSS
+
+	char* ws_data = malloc(RX_BUF_SIZE); // no need to clear since task runs forever
+	if (ws_data == NULL) {
+		vTaskDelete(NULL);
+		return;
+	}
+
     xdev_buffer rx_buffer;
 	rx_buffer.dev_channel = DEV_WIFI;
 
@@ -57,8 +65,13 @@ wait_skt_rx:
 					  portMAX_DELAY );/* Wait a maximum of 100ms for either bit to be set. */
 	while(1)
 	{
-		const int len = recv(sock, ws_data, TCP_BUF_SIZE, 0);
-        //if( xSemaphoreTake( xTCP_Socket_Semaphore, portMAX_DELAY ) )
+		const int current_sock = sock;
+		const unsigned current_session = atomic_load(&tcp_session_id);
+		if (current_sock < 0) {
+			goto wait_skt_rx;
+		}
+
+		const int len = recv(current_sock, ws_data, RX_BUF_SIZE, 0);
         {
         	//check if sock still connected?
 			if (len < 0) {
@@ -68,7 +81,6 @@ wait_skt_rx:
 				xEventGroupSetBits( xSocketEventGroup, PORT_CLOSED_BIT );
 				xEventGroupClearBits( xSocketEventGroup, PORT_OPEN_BIT );
 				ESP_LOGE(TAG, "Error occurred during receiving: errno %d", errno);
-				//xSemaphoreGive( xTCP_Socket_Semaphore );
 				goto wait_skt_rx;
 
 			}
@@ -76,7 +88,6 @@ wait_skt_rx:
 				xEventGroupSetBits( xSocketEventGroup, PORT_CLOSED_BIT );
 				xEventGroupClearBits( xSocketEventGroup, PORT_OPEN_BIT );
 				ESP_LOGW(TAG, "Connection closed");
-				//xSemaphoreGive( xTCP_Socket_Semaphore );
 				goto wait_skt_rx;
 			}
 			else {
@@ -86,13 +97,12 @@ wait_skt_rx:
 					memcpy(rx_buffer.ucElement, ws_data + offset, rx_buffer.usLen);
 					xQueueSend( *xRX_Queue, &rx_buffer, portMAX_DELAY );
 					offset += rx_buffer.usLen;
-				}
 
-				if (uxQueueMessagesWaiting(*xTX_Queue) > 0) {
-					vTaskDelay(pdMS_TO_TICKS(1));
+					if (current_session != atomic_load(&tcp_session_id)) {
+						break;
+					}
 				}
 			}
-			//xSemaphoreGive( xTCP_Socket_Semaphore );
         }
 
 	}
@@ -100,8 +110,15 @@ wait_skt_rx:
 
 static void tcp_tx_task(void *pvParameters)
 {
-	char* ws_data = malloc(TCP_BUF_SIZE); // no need to clear since task runs forever
-	xdev_buffer tx_buffer;
+	#define TX_BUF_SIZE  CONFIG_LWIP_TCP_MSS
+
+	char* ws_data = malloc(TX_BUF_SIZE); // no need to clear since task runs forever
+	if (ws_data == NULL) {
+		vTaskDelete(NULL);
+		return;
+	}
+
+	xdev_tx_buffer tx_buffer;
 
 wait_skt_tx:
 	xEventGroupWaitBits(
@@ -118,47 +135,91 @@ wait_skt_tx:
 		}
 
 		int offset = 0;
+		const int64_t deadline = esp_timer_get_time() + 3500;
+
 		while (true) {
 			memcpy(ws_data + offset, tx_buffer.ucElement, tx_buffer.usLen);
 			offset += tx_buffer.usLen;
 
-			// hand made Nagle's algorithm but with lower latency
-			if (xQueuePeek(*xTX_Queue, &tx_buffer, pdMS_TO_TICKS(3))
-					&& offset + tx_buffer.usLen < TCP_BUF_SIZE) {
-				if (xQueueReceive(*xTX_Queue, &tx_buffer, 0) != pdTRUE) {
-					ESP_LOGE(TAG, "xQueueReceive() fails");
-					assert(false);
-				}
-			} else {
+			if (offset + sizeof(tx_buffer.ucElement) > TX_BUF_SIZE) {
+				break;
+			}
+
+			const int64_t remain = deadline - esp_timer_get_time();
+
+			TickType_t wait = 0;
+			if (remain > 0 && offset < TX_BUF_SIZE / 2) {
+				wait = pdMS_TO_TICKS((remain + 999) / 1000);
+			}
+
+			if (xQueueReceive(*xTX_Queue, &tx_buffer, wait) != pdTRUE) {
 				break;
 			}
 		}
 
-		//if( xSemaphoreTake( xTCP_Socket_Semaphore, portMAX_DELAY ))
 		{
+			const int current_sock = sock;
+			const unsigned current_session = atomic_load(&tcp_session_id);
+			if (current_sock < 0) {
+				goto wait_skt_tx;
+			}
+
+			int timeoutRetries = 2;
+			int nomemRetries = 10;
+
 			int to_write = offset;
 			while (to_write > 0)
 			{
-				int written = send(sock, ws_data + (offset - to_write), to_write, 0);
+				const int64_t t0 = esp_timer_get_time();
+
+				const int written = send(current_sock, ws_data + (offset - to_write), to_write, 0);
+				const int send_errno = errno;
+
+				const int64_t dt = esp_timer_get_time() - t0;
+				if (dt > 30000) {
+					ESP_LOGW(TAG,
+						"send: %lld ms, len=%d, written=%d, queue=%u",
+						(long long)(dt / 1000),
+						to_write,
+						written,
+						(unsigned)uxQueueMessagesWaiting(*xTX_Queue));
+				}
+
 				if (written < 0)
 				{
-					if (errno == EINTR) {
+					if (send_errno == EINTR) {
 						continue; // Interrupted by a signal, repeating
+					} else if (send_errno == ENOMEM) {
+						ESP_LOGE(TAG, "Error occurred during sending: ENOMEM");
+
+						nomemRetries -= 1;
+						if (nomemRetries > 0) {
+							vTaskDelay(pdMS_TO_TICKS(3));
+							continue; // retry sending
+						}
+					} else if (send_errno == EWOULDBLOCK) {
+						ESP_LOGE(TAG, "Error occurred during sending: EWOULDBLOCK");
+
+						timeoutRetries -= 1;
+						if (timeoutRetries > 0) {
+							continue; // retry sending
+						}
+					} else {
+						ESP_LOGE(TAG, "Error occurred during sending: errno %d", send_errno);
 					}
-					if (errno == ENOMEM) {
-						vTaskDelay(pdMS_TO_TICKS(5));
-						continue; // retry sending
-					}
-					ESP_LOGE(TAG, "Error occurred during sending: errno %d", errno);
+
 					xEventGroupSetBits( xSocketEventGroup, PORT_CLOSED_BIT );
 					xEventGroupClearBits( xSocketEventGroup, PORT_OPEN_BIT );
-					//xSemaphoreGive( xTCP_Socket_Semaphore );
 					goto wait_skt_tx;
+				} else if (written == 0) {
+					break;
+				}
+
+				if (current_session != atomic_load(&tcp_session_id)) {
+					break;
 				}
 				to_write -= written;
 			}
-			
-			//xSemaphoreGive( xTCP_Socket_Semaphore );
 		}
 	}
 }
@@ -180,7 +241,6 @@ wait_skt_rx:
 	while(1)
 	{
 		rx_buffer.usLen = recvfrom(listen_sock, rx_buffer.ucElement, sizeof(rx_buffer.ucElement), 0, (struct sockaddr *)&source_addr, &socklen);
-        if( xSemaphoreTake( xTCP_Socket_Semaphore, portMAX_DELAY ) )
         {
         	//check if sock still connected?
 			if (rx_buffer.usLen < 0)
@@ -188,7 +248,6 @@ wait_skt_rx:
 				xEventGroupSetBits( xSocketEventGroup, PORT_CLOSED_BIT );
 				xEventGroupClearBits( xSocketEventGroup, PORT_OPEN_BIT );
 				ESP_LOGE(TAG, "Error occurred during receiving: errno %d", errno);
-				xSemaphoreGive( xTCP_Socket_Semaphore );
 				goto wait_skt_rx;
 
 			}
@@ -200,7 +259,6 @@ wait_skt_rx:
 		        //TODO: what happens if blocked for ever?
 				xQueueSend( *xRX_Queue, &rx_buffer, portMAX_DELAY );
 			}
-			xSemaphoreGive( xTCP_Socket_Semaphore );
         }
 
 	}
@@ -208,7 +266,7 @@ wait_skt_rx:
 
 static void udp_server_tx_task(void *pvParameters)
 {
-	xdev_buffer tx_buffer;
+	xdev_tx_buffer tx_buffer;
 	struct sockaddr_in Recv_addr;
 
 	Recv_addr.sin_family       = AF_INET;
@@ -228,7 +286,6 @@ wait_skt_tx:
 	{
 		xQueueReceive(*xTX_Queue, &tx_buffer, portMAX_DELAY);
 //		ESP_LOGI(TAG, "Sending %d bytes: %s", tx_buffer.usLen, tx_buffer.ucElement);
-        if( xSemaphoreTake( xTCP_Socket_Semaphore, portMAX_DELAY ) )
         {
 			const int err = sendto(listen_sock, tx_buffer.ucElement, tx_buffer.usLen, 0, (struct sockaddr *)&Recv_addr, sizeof(Recv_addr));
 			if (err < 0)
@@ -236,15 +293,12 @@ wait_skt_tx:
 				ESP_LOGE(TAG, "Error occurred during sending: errno %d", errno);
 				xEventGroupSetBits( xSocketEventGroup, PORT_CLOSED_BIT );
 				xEventGroupClearBits( xSocketEventGroup, PORT_OPEN_BIT );
-				xSemaphoreGive( xTCP_Socket_Semaphore );
 				goto wait_skt_tx;
 			}
-	        xSemaphoreGive( xTCP_Socket_Semaphore );
         }
 	}
 }
 
-char rx_buffer[128];
 static void tcp_server_task(void *pvParameters)
 {
     char addr_str[128];
@@ -319,20 +373,43 @@ accept_socket:
 			if (sock < 0)
 			{
 				ESP_LOGE(TAG, "Unable to accept connection: errno %d", errno);
+				vTaskDelay(pdMS_TO_TICKS(3));
 				goto accept_socket;
 			}
 			xEventGroupClearBits(xSocketEventGroup, PORT_CLOSED_BIT);
 			
 		    int keepAlive = 1; // LwIP stack itself checks the liveness of the TCP connection
-			setsockopt(sock, SOL_SOCKET, SO_KEEPALIVE, &keepAlive, sizeof(keepAlive));
+			if (setsockopt(sock, SOL_SOCKET, SO_KEEPALIVE, &keepAlive, sizeof(keepAlive)) != 0) {
+				ESP_LOGE(TAG, "SO_KEEPALIVE fails: %d", errno);
+			}
+
 		    int keepIdle = 5; // Start checking the liveness after 5 seconds of silence
-			setsockopt(sock, IPPROTO_TCP, TCP_KEEPIDLE, &keepIdle, sizeof(keepIdle));
-		    int keepInterval = 2; // Repeat checking the liveness every 2 sec
-			setsockopt(sock, IPPROTO_TCP, TCP_KEEPINTVL, &keepInterval, sizeof(keepInterval));
-		    int keepCount = 3; // Terminate TCP connection after 3 failed checks
-			setsockopt(sock, IPPROTO_TCP, TCP_KEEPCNT, &keepCount, sizeof(keepCount));
+			if (setsockopt(sock, IPPROTO_TCP, TCP_KEEPIDLE, &keepIdle, sizeof(keepIdle)) != 0) {
+				ESP_LOGE(TAG, "TCP_KEEPIDLE fails: %d", errno);
+			}
+
+			int keepInterval = 2; // Repeat checking the liveness every 2 sec
+			if (setsockopt(sock, IPPROTO_TCP, TCP_KEEPINTVL, &keepInterval, sizeof(keepInterval)) != 0) {
+				ESP_LOGE(TAG, "TCP_KEEPINTVL fails: %d", errno);
+			}
+
+			int keepCount = 3; // Terminate TCP connection after 3 failed checks
+			if (setsockopt(sock, IPPROTO_TCP, TCP_KEEPCNT, &keepCount, sizeof(keepCount)) != 0) {
+				ESP_LOGE(TAG, "TCP_KEEPCNT fails: %d", errno);
+			}
+
 			int nodelay = 1; // Turn off Nagle's algorithm (200 ms delay)
-			setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+			if (setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay)) != 0) {
+				ESP_LOGE(TAG, "TCP_NODELAY fails: %d", errno);
+			}
+
+			struct timeval timeout = {
+				.tv_sec = 1,
+				.tv_usec = 0
+			};
+			if (setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) != 0) {
+				ESP_LOGE(TAG, "SO_SNDTIMEO fails: %d", errno);
+			}
 
 			// Convert ip address to string
 			if (source_addr.ss_family == PF_INET)
@@ -340,6 +417,7 @@ accept_socket:
 				inet_ntoa_r(((struct sockaddr_in *)&source_addr)->sin_addr, addr_str, sizeof(addr_str) - 1);
 			}
 			ESP_LOGI(TAG, "Socket accepted ip address: %s", addr_str);
+
 			xEventGroupSetBits( xSocketEventGroup, PORT_OPEN_BIT );
 			xEventGroupWaitBits(
 					  xSocketEventGroup,   /* The event group being tested. */
@@ -348,10 +426,25 @@ accept_socket:
 					  pdFALSE,       /* Don't wait for both bits, either bit will do. */
 					  portMAX_DELAY );/* Wait a maximum of 100ms for either bit to be set. */
 			xEventGroupClearBits( xSocketEventGroup, PORT_OPEN_BIT );
-			ESP_LOGI(TAG, "Socket disconnected...");
+			ESP_LOGW(TAG, "Socket disconnected...");
+
+			const int current_sock = sock;
+			sock = -1;
+    	    atomic_fetch_add(&tcp_session_id, 1);
+			vTaskDelay(pdMS_TO_TICKS(3));
+
+			struct linger linger_cfg = {
+				.l_onoff = 1,
+				.l_linger = 0
+			};
+			if (setsockopt(current_sock, SOL_SOCKET, SO_LINGER, &linger_cfg, sizeof(linger_cfg)) != 0) {
+				ESP_LOGE(TAG, "SO_LINGER fails: %d", errno);
+			}
+
+			shutdown(current_sock, SHUT_RDWR);
+			close(current_sock);
+
 			notify_connection_closed(DEV_WIFI);
-			shutdown(sock, SHUT_RDWR);
-			close(sock);
 		}
 		else
 		{
@@ -370,11 +463,10 @@ accept_socket:
 			xEventGroupClearBits( xSocketEventGroup, PORT_OPEN_BIT );
 			ESP_LOGI(TAG, "UDP socket error");
 
-			shutdown(sock, 0);
-			close(sock);
 			goto CLEAN_UP;
 
 			//////
+			/*
             struct sockaddr_storage source_addr; // Large enough for both IPv4 or IPv6
             socklen_t socklen = sizeof(source_addr);
             int len = recvfrom(listen_sock, rx_buffer, sizeof(rx_buffer) - 1, 0, (struct sockaddr *)&source_addr, &socklen);
@@ -410,7 +502,7 @@ accept_socket:
                     break;
                 }
             }
-
+			*/
             //////
 		}
     }
@@ -420,17 +512,14 @@ CLEAN_UP:
     vTaskDelete(NULL);
 }
 
-int8_t tcp_port_open(void)
+int8_t tcp_port_open()
 {
-	EventBits_t uxBits;
-	if(xSocketEventGroup != NULL)
-	{
-		uxBits = xEventGroupGetBits(xSocketEventGroup);
-
-		return (uxBits & PORT_OPEN_BIT);
+	if (xSocketEventGroup != NULL) {
+		return (xEventGroupGetBits(xSocketEventGroup) & PORT_OPEN_BIT) == PORT_OPEN_BIT;
 	}
-	else return 0;
+	return 0;
 }
+
 TaskHandle_t xserver_handle = NULL;
 TaskHandle_t xtx_handle = NULL;
 TaskHandle_t xrx_handle = NULL;
@@ -439,7 +528,6 @@ int8_t tcp_server_init(uint32_t port, QueueHandle_t *xTXp_Queue, QueueHandle_t *
 	server_port = port;
 	xTX_Queue = xTXp_Queue;
 	xRX_Queue = xRXp_Queue;
-	xTCP_Socket_Semaphore = xSemaphoreCreateMutex();
 	xSocketEventGroup = xEventGroupCreate();
 	xEventGroupSetBits( xSocketEventGroup, PORT_CLOSED_BIT );
 	xEventGroupClearBits( xSocketEventGroup, PORT_OPEN_BIT );
@@ -447,8 +535,8 @@ int8_t tcp_server_init(uint32_t port, QueueHandle_t *xTXp_Queue, QueueHandle_t *
 	xTaskCreate(tcp_server_task, "tcp_server", 1024*3, NULL, 5, &xserver_handle);
 	if(!udp_enable)
 	{
-		xTaskCreate(tcp_rx_task, "tcp_rx_task", 1024*3, NULL, 5, &xrx_handle);
-		xTaskCreate(tcp_tx_task, "tcp_tx_task", 1024*3, NULL, 5, &xtx_handle);
+		xTaskCreate(tcp_rx_task, "tcp_rx_task", 1024*3, NULL, 6, &xrx_handle);
+		xTaskCreate(tcp_tx_task, "tcp_tx_task", 1024*3, NULL, 8, &xtx_handle);
 	}
 	else
 	{
@@ -457,18 +545,3 @@ int8_t tcp_server_init(uint32_t port, QueueHandle_t *xTXp_Queue, QueueHandle_t *
 	}
 	return 0;
 }
-void tcp_server_suspend(void)
-{
-	vTaskSuspend(xserver_handle);
-	vTaskSuspend(xtx_handle);
-	vTaskSuspend(xrx_handle);
-}
-
-void tcp_server_resume(void)
-{
-	vTaskResume(xserver_handle);
-	vTaskResume(xtx_handle);
-	vTaskResume(xrx_handle);
-}
-
-

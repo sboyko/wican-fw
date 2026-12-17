@@ -18,14 +18,7 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
-
-#ifndef __COMM_SERVER_H__
-#define __COMM_SERVER_H__
+#pragma once
 
 int8_t tcp_server_init(uint32_t port, QueueHandle_t *xTXp_Queue, QueueHandle_t *xRXp_Queue, uint8_t udp_en);
-
-int8_t tcp_port_open(void);
-void tcp_server_suspend(void);
-void tcp_server_resume(void);
-
-#endif
+int8_t tcp_port_open();

@@ -24,6 +24,7 @@
 #include <esp_ota_ops.h>
 #include <esp_wifi.h>
 #include <esp_timer.h>
+#include <mbedtls/sha256.h>
 
 #include <stdatomic.h>
 #include <ctype.h> // isprint
@@ -65,8 +66,9 @@
 
 static QueueHandle_t xMsg_Tx_Queue, xmsg_ws_tx_queue, xmsg_ble_tx_queue, xmsg_uart_tx_queue, xmsg_kline_tx_queue;
 static QueueHandle_t xMsg_Rx_Queue, xmsg_mqtt_rx_queue, xmsg_kline_rx_queue;
+static QueueHandle_t eventTx_Queue = NULL; // one-sized queue to post 'host_txQueue' changes event
 
-static QueueHandle_t* host_txQueue = NULL;
+static _Atomic(QueueHandle_t*) host_txQueue = NULL;
 static int64_t host_tx_last_time = 0; // last time we successfully scheduled send message to host
 static int64_t host_rx_last_time = 0; // last time we successfully received message from host (or fake-received when bulk-mode)
 static const TickType_t RESPONSE_TICKS = pdMS_TO_TICKS(20);
@@ -154,13 +156,22 @@ static void set_wic_tx_led(const bool state)
 
 static bool hasHostTxConnection()
 {
-	return esp_timer_get_time() - host_rx_last_time < 6*1000*1000; // doubled PING time
+	return esp_timer_get_time() - host_rx_last_time < 6000*1000; // doubled PING time
 }
 
 //TODO: make this pretty?
 bool host_tx_task(const char* str, uint32_t len, QueueHandle_t *q)
 {
-	xdev_buffer xsend_buffer;
+	if (str == NULL || q == NULL) {
+        return false;
+    }
+
+	QueueHandle_t const tx_queue = *q;
+    if (tx_queue == NULL) {
+        return false;
+    }
+
+	xdev_tx_buffer xsend_buffer;
 
 	const int totalLength = (len == 0 ? strlen(str) : len);
 	int offset = 0;
@@ -172,13 +183,20 @@ bool host_tx_task(const char* str, uint32_t len, QueueHandle_t *q)
 		
 		xsend_buffer.usLen = MIN(totalLength - offset, sizeof(xsend_buffer.ucElement));
 		memcpy(xsend_buffer.ucElement, str + offset, xsend_buffer.usLen);
-		if (xQueueSend( *q, &xsend_buffer, pdMS_TO_TICKS(100) ) != pdTRUE) {
-			ESP_LOGE(TAG, "xQueueSend() fails");
+		if (xQueueSend( tx_queue, &xsend_buffer, pdMS_TO_TICKS(100) ) != pdTRUE) {
+
+			ESP_LOGE(TAG, "TX queue full: TCP=%d, len=%u, offset=%u, waiting=%u, free=%u",
+				tx_queue == xMsg_Tx_Queue,
+				(unsigned)totalLength,
+				(unsigned)offset,
+				(unsigned)uxQueueMessagesWaiting(tx_queue),
+				(unsigned)uxQueueSpacesAvailable(tx_queue));
+
 			return false;
 		}
 		offset += xsend_buffer.usLen;
 	
-		ESP_LOG_BUFFER_HEXDUMP(TAG, xsend_buffer.ucElement, xsend_buffer.usLen, ESP_LOG_INFO);
+		// ESP_LOG_BUFFER_HEXDUMP(TAG, xsend_buffer.ucElement, xsend_buffer.usLen, ESP_LOG_INFO);
 	}
 
 	host_tx_last_time = esp_timer_get_time();
@@ -186,48 +204,61 @@ bool host_tx_task(const char* str, uint32_t len, QueueHandle_t *q)
 	return true;
 }
 
-int hostHasNewData()
-{
-	return uxQueueMessagesWaiting(xMsg_Rx_Queue);
-}
-
 static QueueHandle_t* getHostTxQueue()
 {
 	return atomic_load(&host_txQueue);
 }
 
+static int hostHasNewData()
+{
+	return uxQueueMessagesWaiting(xMsg_Rx_Queue)
+		|| getHostTxQueue() == NULL; // terminates waiting in case no connection to host
+}
+
 static bool setHostTxQueue(QueueHandle_t* const queue)
 {
 	QueueHandle_t* const txQueue = getHostTxQueue();
-	if (queue != NULL && txQueue != NULL && txQueue != queue) {
+	if (txQueue == queue) {
+		return true;
+	}
+
+	if (queue != NULL && txQueue != NULL) {
 		ESP_LOGE(TAG, "simultaneous session");
 		host_tx_task("simultaneous_session_UNABLETOCONNECT\r>", 0, queue);
 		return false;
 	}
 
 	QueueHandle_t* const old_txQueue = atomic_exchange(&host_txQueue, queue);
+	dev_channel_t event = DEV_NONE;
 
-	if (queue == NULL && old_txQueue != NULL) {
+	if (queue == NULL) {
+		if (old_txQueue == NULL) { // someone was faster than we do
+			return true;
+		}
 		ESP_LOGW(TAG, "to NULL");
-
-		vTaskDelay(pdMS_TO_TICKS(10));
 		xQueueReset(*old_txQueue);
 	}
-
-	if ((settings_get_int(CFG_WIC_HSI) & WIC_HSI_BLE) == WIC_HSI_BLE) {
-		// Impotant: when BLE is on then USB sometimes fail under heavy load
-		if (old_txQueue != queue) {
-			if (old_txQueue == &xmsg_uart_tx_queue && queue == NULL) {
-				ble_enable();
-				ESP_LOGW(TAG, "enable ble");
-			} else if (queue == &xmsg_uart_tx_queue) {
-				ble_disable();
-				ESP_LOGW(TAG, "disable ble");
-			} else if (old_txQueue == &xmsg_ble_tx_queue && queue == NULL) {
-				ble_disconnect();
-			}
-		}
+	 else if (queue == &xmsg_uart_tx_queue) {
+		ESP_LOGW(TAG, "to USB");
+		event = DEV_UART;
 	}
+	 else if (queue == &xmsg_ble_tx_queue) {
+		ESP_LOGW(TAG, "to BLE");
+		event = DEV_BLE;
+	}
+	 else if (queue == &xMsg_Tx_Queue) {
+		ESP_LOGW(TAG, "to WIFI");
+		event = DEV_WIFI;
+	}
+	else if (queue == &xmsg_ws_tx_queue) {
+		ESP_LOGW(TAG, "to WEB");
+		event = DEV_WIFI_WS;
+	}
+	else {
+		ESP_LOGW(TAG, "to <unk>");
+	}
+
+	xQueueOverwrite(eventTx_Queue, &event);
 
 	return true;
 }
@@ -264,7 +295,7 @@ static void host_rx_task(void *pvParameters)
 			if (getHostTxQueue()) {
 				if (perm_delay > 0) {
 					hasCommand = elm327_process_perm_cmd(&rx_buffer);
-				} else if (esp_timer_get_time() - host_rx_last_time > 2*1000*1000) {
+				} else if (esp_timer_get_time() - host_rx_last_time > 2000*1000) {
 					if (elm327_process_idle_cmd(&rx_buffer)) { // send idle_cmd in case 'bulk' mode in on
 						hasCommand = true;
 						host_rx_last_time = esp_timer_get_time();
@@ -278,7 +309,7 @@ static void host_rx_task(void *pvParameters)
 			host_rx_last_time = esp_timer_get_time();
 		}
 
-		ESP_LOG_BUFFER_HEXDUMP(TAG, rx_buffer.ucElement, rx_buffer.usLen, ESP_LOG_INFO);
+		// ESP_LOG_BUFFER_HEXDUMP(TAG, rx_buffer.ucElement, rx_buffer.usLen, ESP_LOG_INFO);
 
 		uint8_t* msg_ptr = rx_buffer.ucElement;
 		int temp_len = rx_buffer.usLen;
@@ -302,15 +333,15 @@ static void host_rx_task(void *pvParameters)
 		{
 			if (rx_buffer.dev_channel == DEV_WIFI_WS && config_server_ws_connected()) {
 				twai_message_t tx_msg;
-				slcan_parse_str(msg_ptr, temp_len, &tx_msg, host_txQueue);
+				slcan_parse_str(msg_ptr, temp_len, &tx_msg, queue);
 			} else {
-				elm327_process_cmd(msg_ptr, temp_len, host_txQueue, hostHasNewData);
+				elm327_process_cmd(msg_ptr, temp_len, queue, hostHasNewData);
 			}
 		}
 		else if(protocol == SLCAN)
 		{
 			twai_message_t tx_msg;
-			slcan_parse_str(msg_ptr, temp_len, &tx_msg, host_txQueue);
+			slcan_parse_str(msg_ptr, temp_len, &tx_msg, queue);
 		}
 		else if(protocol == REALDASH)
 		{
@@ -325,7 +356,7 @@ static void host_rx_task(void *pvParameters)
 		else if(protocol == SAVVYCAN)
 		{
 			twai_message_t tx_msg;
-			gvret_parse(msg_ptr, temp_len, &tx_msg, &xMsg_Tx_Queue);
+			gvret_parse(msg_ptr, temp_len, &tx_msg, queue);
 		}
 	}
 }
@@ -335,14 +366,10 @@ static void can_rx_task(void *pvParameters)
 	xdev_buffer ucTCP_TX_Buffer;
 	twai_message_t rx_msg;
 	mqtt_can_message_t mqtt_rx_msg;
+	static int64_t can_disable_request_time = 0;
 
 	while(true)
 	{
-		if (!can_is_enabled()) {
-			vTaskDelay(pdMS_TO_TICKS(10));
-			continue;
-		}
-
 		if(can_receive(&rx_msg, pdMS_TO_TICKS(5)) == ESP_OK)
 		{
 			// ESP_LOGI(TAG, "%08X%c  %02X %02X %02X %02X %02X %02X %02X %02X",
@@ -376,9 +403,14 @@ static void can_rx_task(void *pvParameters)
 				if (ucTCP_TX_Buffer.usLen > 0) {
 					host_tx_task((const char*)ucTCP_TX_Buffer.ucElement, ucTCP_TX_Buffer.usLen, txQueue);
 				}
+				can_disable_request_time = 0;
 			} else { // no activity on WiCAN
-				can_disable();
-				gpio_set_level(CAN_TRES_GPIO_NUM, 1); // CAN TR 'off'
+				if (can_disable_request_time == 0) {
+					can_disable_request_time = esp_timer_get_time();
+				} else if (esp_timer_get_time() - can_disable_request_time > 6000*1000) { // doubled PING time before actual CAN disabling
+					can_disable();
+					gpio_set_level(CAN_TRES_GPIO_NUM, 1); // CAN TR 'off'
+				}
 			}
 
 			if(mqtt_connected() && mqtt_elm327_log_en == 0)
@@ -535,6 +567,8 @@ static void ping_pong_task(void *pvParameters)
 	bool isFlareNotFade = true;
 
 	TickType_t prevWakeup = 0;
+	dev_channel_t event = DEV_NONE;
+
 	while(true)
 	{
 		vTaskDelayUntil(&prevWakeup, pdMS_TO_TICKS(STEP_DELAY_MS));
@@ -555,8 +589,77 @@ static void ping_pong_task(void *pvParameters)
 		//
 		if (esp_timer_get_time() - host_tx_last_time > 500*1000) { // no send to host for 500ms
 			QueueHandle_t* const txQueue = getHostTxQueue();
-			if (txQueue) {
+			if (txQueue && uxQueueMessagesWaiting(*txQueue) == 0) {
 				host_tx_task("\r", 0, txQueue);
+			}
+		}
+
+		if (xQueueReceive(eventTx_Queue, &event, 0) == pdTRUE) {
+			const uint32_t wic_hsi = settings_get_int(CFG_WIC_HSI);
+
+			switch (event) {
+				case DEV_UART: {
+					if ((wic_hsi & (WIC_HSI_WIFI | WIC_HSI_WEB)) != 0) {
+						config_server_stop();
+						if ((wic_hsi & WIC_HSI_WEB) != WIC_HSI_WEB) { // want to see actual WEB status when connecting to USB
+							wifi_network_stop();
+						}
+					}
+
+					if ((wic_hsi & WIC_HSI_BLE) == WIC_HSI_BLE) {
+						ble_disable();
+					}
+
+					break;
+				}
+
+				case DEV_BLE: {
+					if ((wic_hsi & (WIC_HSI_WIFI | WIC_HSI_WEB)) != 0) {
+						config_server_stop();
+						wifi_network_stop();
+					}
+
+					break;
+				}
+
+				case DEV_WIFI:
+				case DEV_WIFI_WS: {
+					if ((wic_hsi & WIC_HSI_BLE) == WIC_HSI_BLE) {
+						ble_disable();
+					}
+
+					esp_err_t ret = esp_wifi_set_ps(WIFI_PS_NONE);
+					if (ret != ESP_OK) {
+						ESP_LOGE(TAG, "esp_wifi_set_ps failed: %s", esp_err_to_name(ret));
+					} else {
+						ESP_LOGW(TAG, "esp_wifi_set_ps set to : %s", "NONE");
+					}
+
+					break;
+				}
+
+				case DEV_NONE:
+				default: {
+					if ((wic_hsi & (WIC_HSI_WIFI | WIC_HSI_WEB)) != 0) {
+						wifi_network_start();
+						config_server_restart();
+					}
+
+					if ((wic_hsi & WIC_HSI_BLE) == WIC_HSI_BLE) {
+						ble_enable();
+					}
+
+					if ((wic_hsi & WIC_HSI_USB) == WIC_HSI_USB) {
+						// UART0 reinit
+					}
+
+					esp_err_t ret = esp_wifi_set_ps((wic_hsi & WIC_HSI_BLE) == WIC_HSI_BLE ? WIFI_PS_MIN_MODEM : WIFI_PS_NONE);
+					if (ret != ESP_OK) {
+						ESP_LOGE(TAG, "esp_wifi_set_ps failed: %s", esp_err_to_name(ret));
+					} else {
+						ESP_LOGW(TAG, "esp_wifi_set_ps set to : %s", ((wic_hsi & WIC_HSI_BLE) == WIC_HSI_BLE ? "MIN_MODEM" : "NONE"));
+					}
+				}
 			}
 		}
 	}
@@ -585,9 +688,12 @@ void notify_connection_closed(const dev_channel_t channel)
 }
 
 // API (declared in types.h)
-void fill_adapter_name(char* name)
+void fill_adapter_name(char* name, const size_t max_size)
 {
 	// Expecting 'name' is at least 32 bytes: 4('WiC_') + wic_name(up to 14) + 1('.') + 6*2(MAC) + 1('\0') = 32
+	if (max_size < 32) {
+		return;
+	}
 
 	sprintf(name, "WiC_");
 	settings_get_string(CFG_WIC_NAME, name + strlen(name), LEN_WIC_NAME);
@@ -602,6 +708,43 @@ void fill_adapter_name(char* name)
 	for (int i = 0; i < 6; ++i) {
 		offset += sprintf(name + offset, "%02x", derived_mac_addr[i]);
 	}
+}
+
+// API (declared in types.h)
+void fill_protocol_info(char* info, const size_t max_size)
+{
+	QueueHandle_t* const queue = getHostTxQueue();
+
+	if (queue == &xmsg_ble_tx_queue) { // BLE
+		ble_protocol_info(info, max_size);
+	} else if (queue == &xmsg_uart_tx_queue) { // USB
+	} else if (queue == &xMsg_Tx_Queue) { // WIFI
+	} else if (queue == &xmsg_ws_tx_queue) { // WEB
+	} else { // <unk>
+	}
+}
+
+// API (declared in types.h)
+uint32_t generate_passkey(const uint32_t passkeySalt)
+{
+	uint8_t input[6 + 4];
+	esp_efuse_mac_get_default(input);
+	memcpy(input + 6, &passkeySalt, sizeof(passkeySalt));
+
+	uint8_t hash[32] = {0};
+	if (mbedtls_sha256(input, sizeof(input), hash, 0) != 0) { // '0' for SHA-256
+		return passkeySalt; // fallback
+	}
+
+	// Собираем 32-битное число из первых 4 байт хеша (Big-Endian)
+	const uint32_t raw_val = ((uint32_t)hash[0] << 24) |
+			((uint32_t)hash[1] << 16) |
+			((uint32_t)hash[2] << 8)  |
+			((uint32_t)hash[3]);
+
+	const uint32_t passkeyPower = (passkeySalt > 1000000 ? 1000000000 : 1000000);
+	const uint32_t start = passkeyPower / 10;
+	return start + (raw_val % (passkeyPower - start)); // Range 100000..999999 (exactly 6 digits, no leading zeros)
 }
 
 #if ESP_LOG_MAIN != 0
@@ -647,8 +790,6 @@ void app_main(void)
 	gpio_set_level(PRGEN_GPIO_NUM, 1); // PRGEN 'off'
 
 	xMsg_Rx_Queue = xQueueCreate(WICAN_RX_QUEUE_SIZE, sizeof( xdev_buffer) ); // common RX queue
-	xMsg_Tx_Queue = xQueueCreate(32, sizeof( xdev_buffer) ); // TCP TX queue
-	xmsg_ws_tx_queue = xQueueCreate(64, sizeof( xdev_buffer) ); // WS TX queue
 
 	const esp_partition_t *running = esp_ota_get_running_partition();
 	esp_ota_img_states_t ota_state;
@@ -673,36 +814,9 @@ void app_main(void)
 			derived_mac_addr[0], derived_mac_addr[1], derived_mac_addr[2],
 			derived_mac_addr[3], derived_mac_addr[4], derived_mac_addr[5]);
 	
-	config_server_start(&xmsg_ws_tx_queue, &xMsg_Rx_Queue, uid);
-	slcan_init(&host_tx_task);
+	//slcan_init(&host_tx_task);
 
-	/*
-	int8_t can_datarate = config_server_get_can_rate();
-	(can_datarate != -1) ? can_init(can_datarate):can_init(CAN_500K);
 
-	if(can_datarate != -1)
-	{
-		can_set_bitrate(can_datarate);
-	}
-	else
-	{
-		ESP_LOGE(TAG, "error going to default CAN_500K");
-		can_set_bitrate(CAN_500K);
-	}
-
-	if(config_server_get_can_mode() == CAN_NORMAL)
-	{
-		can_set_silent(0);
-	}
-	else
-	{
-		can_set_silent(1);
-	}
-
-	static twai_filter_config_t allPassFilter = TWAI_FILTER_CONFIG_ACCEPT_ALL();
-	can_set_filter(allPassFilter.acceptance_code);
-	can_set_mask(allPassFilter.acceptance_mask);
-	*/
 	can_init(CAN_100K); // one-time initialization, actual CAN bitrate will be set further
 
 	//protocol = config_server_protocol();
@@ -765,61 +879,55 @@ void app_main(void)
 //	}
 
 
-	wifi_network_init();
+    const uint32_t wic_hsi = settings_get_int(CFG_WIC_HSI);
 
-	if((settings_get_int(CFG_WIC_HSI) & WIC_HSI_WIFI) == WIC_HSI_WIFI)
+    if ((wic_hsi & (WIC_HSI_WIFI | WIC_HSI_WEB)) != 0) {
+		wifi_network_init();
+
+		xMsg_Tx_Queue = xQueueCreate(96, sizeof( xdev_tx_buffer) ); // TCP TX queue
+		xmsg_ws_tx_queue = xQueueCreate(128, sizeof( xdev_tx_buffer) ); // WS TX queue
+		config_server_start(&xmsg_ws_tx_queue, &xMsg_Rx_Queue, uid);
+	}
+
+	if((wic_hsi & WIC_HSI_WIFI) == WIC_HSI_WIFI)
 	{
 		tcp_server_init(settings_get_int(CFG_WIFI_AP_PORT), &xMsg_Tx_Queue, &xMsg_Rx_Queue,
 			settings_get_int(CFG_WIFI_AP_PROTO));
 	}
 
-	if((settings_get_int(CFG_WIC_HSI) & WIC_HSI_BLE) == WIC_HSI_BLE)
+	if((wic_hsi & WIC_HSI_BLE) == WIC_HSI_BLE)
 	{
 		char ble_uid[32]; // sync with wifi_ap_config_t.ssid[32] from 'esp_wifi_types_generic.h'
-		fill_adapter_name(ble_uid);
+		fill_adapter_name(ble_uid, sizeof(ble_uid));
 
 		uint32_t pass = settings_get_int(CFG_BLE_PASS);
-		xmsg_ble_tx_queue = xQueueCreate(64, sizeof( xdev_buffer) ); // BLE TX queue
+		xmsg_ble_tx_queue = xQueueCreate(96, sizeof( xdev_tx_buffer) ); // BLE TX queue
 		ble_init(&xmsg_ble_tx_queue, &xMsg_Rx_Queue, pass, ble_uid);
 	}
 
 
 	esp_app_desc_t running_app_info;
-	if (esp_ota_get_partition_description(running, &running_app_info) == ESP_OK)
-	{
+	if (esp_ota_get_partition_description(running, &running_app_info) == ESP_OK) {
 		ESP_LOGI(TAG, "Running firmware version: %s", ensurePrintable(running_app_info.version, sizeof(running_app_info.version)));
 		ESP_LOGI(TAG, "Project Name: %s", ensurePrintable(running_app_info.project_name, sizeof(running_app_info.project_name)));
-
-		if(strstr(running_app_info.project_name, "usb") != 0)
-		{
-			project_hardware_rev = WICAN_USB_V100;
-			ESP_LOGI(TAG, "project_hardware_rev: USB");
-
-			xmsg_uart_tx_queue = xQueueCreate(32, sizeof( xdev_buffer) ); // USB / GPS TX queue
-			xmsg_kline_tx_queue = xQueueCreate(8, sizeof( xdev_buffer) ); // K-Line TX queue
-			xmsg_kline_rx_queue = xQueueCreate(8, sizeof( xdev_buffer) ); // K-Line RX queue
-	   		wc_uart_init(&xmsg_uart_tx_queue, &xMsg_Rx_Queue, &xmsg_kline_tx_queue, &xmsg_kline_rx_queue, GPS_POWER_GPIO_NUM);
-			
-			elm327_kline_init(&xmsg_kline_tx_queue, &xmsg_kline_rx_queue);
-		}
-		else
-		{
-			ESP_LOGI(TAG, "project_hardware_rev: OBD");
-			if(strstr(running_app_info.project_name, "hv210") != 0)
-			{
-				project_hardware_rev = WICAN_V210;
-			}
-			else
-			{
-				project_hardware_rev = WICAN_V300;
-			}
-		}
 	}
 
-	xTaskCreate(host_rx_task, "host_rx_task", 1024*6, NULL, 5, NULL);
-	xTaskCreate(can_rx_task, "can_rx_task", 1024*3, NULL, 5, NULL);
-	xTaskCreate(nmea_rx_task, "nmea_rx_task", 1024*3, NULL, 5, NULL);
-	xTaskCreate(ping_pong_task, "ping_pong_task", 1024*2, NULL, 5, NULL);
+	project_hardware_rev = WICAN_USB_V100;
+	ESP_LOGI(TAG, "project_hardware_rev: USB");
+
+	xmsg_uart_tx_queue = xQueueCreate(48, sizeof( xdev_tx_buffer) ); // USB / GPS TX queue
+	xmsg_kline_tx_queue = xQueueCreate(16, sizeof( xdev_tx_buffer) ); // K-Line TX queue
+	xmsg_kline_rx_queue = xQueueCreate(8, sizeof( xdev_buffer) ); // K-Line RX queue
+	wc_uart_init(&xmsg_uart_tx_queue, &xMsg_Rx_Queue, &xmsg_kline_tx_queue, &xmsg_kline_rx_queue, GPS_POWER_GPIO_NUM);
+	
+	elm327_kline_init(&xmsg_kline_tx_queue, &xmsg_kline_rx_queue);
+
+	eventTx_Queue = xQueueCreate(1, sizeof(dev_channel_t));
+
+	xTaskCreate(host_rx_task, "host_rx_task", 1024*6, NULL, 7, NULL);
+	xTaskCreate(can_rx_task, "can_rx_task", 1024*3, NULL, 7, NULL);
+	xTaskCreate(nmea_rx_task, "nmea_rx_task", 1024*3, NULL, 4, NULL);
+	xTaskCreate(ping_pong_task, "ping_pong_task", 1024*4, NULL, 4, NULL);
 
 	// temporary disable due to conflict with setup_uart_usb(..) in 'wc_uart.c'
 	/*

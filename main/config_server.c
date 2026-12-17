@@ -30,6 +30,7 @@
 #include <mbedtls/sha256.h>
 #include <mbedtls/platform_util.h>
 #include <esp_mac.h>
+#include <esp_timer.h>
 
 #include "esp_log_wican.h"
 #include "ecc256.h"
@@ -47,7 +48,6 @@
 
 #define TAG  __func__
 
-#define WIFI_CONNECTED_BIT          BIT0
 #define WS_HANDLER_CONNECTED_BIT    BIT1
 
 static TaskHandle_t ws_tx_task_handle = NULL;
@@ -554,7 +554,6 @@ static esp_err_t ws_handler(httpd_req_t *req)
 //        ESP_LOGI(TAG, "Handshake done, the new connection was opened");
         rsp_arg.hd = req->handle;
         rsp_arg.fd = httpd_req_to_sockfd(req);
-//        tcp_server_suspend();
 //        vTaskResume(ws_tx_task_handle);
         xEventGroupSetBits( xServerEventGroup, WS_HANDLER_CONNECTED_BIT );
         return ESP_OK;
@@ -1205,23 +1204,6 @@ config_error:
 
 }
 
-void config_server_wifi_connected(bool flag)
-{
-	if(flag)
-	{
-		xEventGroupSetBits( xServerEventGroup, WIFI_CONNECTED_BIT );
-	}
-	else
-	{
-		xEventGroupClearBits( xServerEventGroup, WIFI_CONNECTED_BIT );
-	}
-}
-
-static bool config_server_get_wifi_connected(void)
-{
-	return WIFI_CONNECTED_BIT == (xEventGroupGetBits(xServerEventGroup) & WIFI_CONNECTED_BIT);
-}
-
 void config_server_set_sta_ip(char* ip)
 {
 	xQueueOverwrite(xip_Queue, ip);
@@ -1267,7 +1249,6 @@ static void config_server_init()
     if(xServerEventGroup == NULL)
     {
     	xServerEventGroup = xEventGroupCreate();
-    	config_server_wifi_connected(0);
     }
 
     if(xip_Queue == NULL)
@@ -1417,10 +1398,10 @@ static httpd_handle_t config_httpd_start()
 
 static void ws_tx_task(void *pvParameters)
 {
-	const static int TCP_BUF_SIZE = 1380; // 1380 байт из-за хедеров (или 1380 для wss:// и 1420 для ws://)
-	char* ws_data = malloc(TCP_BUF_SIZE); // no need to clear since task runs forever
+	const static int TX_BUF_SIZE = 1380; // 1380 байт из-за хедеров (или 1380 для wss:// и 1420 для ws://)
+	char* ws_data = malloc(TX_BUF_SIZE); // no need to clear since task runs forever
 
-	xdev_buffer tx_buffer;
+	xdev_tx_buffer tx_buffer;
 	httpd_ws_frame_t ws_pkt = {
 		.type = HTTPD_WS_TYPE_TEXT,
 	};
@@ -1431,23 +1412,42 @@ static void ws_tx_task(void *pvParameters)
 			continue;
 		}
 
-		if (config_server_get_wifi_connected() && ws_authenticated) {
+		if (wifi_network_is_connected() && ws_authenticated) {
 			int offset = 0;
+			const int64_t deadline = esp_timer_get_time() + 4500;
+
 			while (true) {
 				memcpy(ws_data + offset, tx_buffer.ucElement, tx_buffer.usLen);
 				offset += tx_buffer.usLen;
 
-				if (offset + sizeof(tx_buffer.ucElement) <= TCP_BUF_SIZE
-					&& xQueueReceive(*xTX_Queue, &tx_buffer, pdMS_TO_TICKS(3)) == pdTRUE
-					) {
-					continue;
+				if (offset + sizeof(tx_buffer.ucElement) > TX_BUF_SIZE) {
+					break;
 				}
-				break;
+
+				const int64_t remain = deadline - esp_timer_get_time();
+
+				TickType_t wait = 0;
+				if (remain > 0 && offset < TX_BUF_SIZE / 2) {
+					wait = pdMS_TO_TICKS((remain + 999) / 1000);
+				}
+
+				if (xQueueReceive(*xTX_Queue, &tx_buffer, wait) != pdTRUE) {
+					break;
+				}
 			}
 
-			const int sentBytes = esp_websocket_client_send(ws_client, ws_data, offset, pdMS_TO_TICKS(100));
-			if (sentBytes < 0) {
-				ESP_LOGE(TAG, "esp_websocket_client_send() fails");
+			const int64_t t0 = esp_timer_get_time();
+
+			const int sentBytes = esp_websocket_client_send(ws_client, ws_data, offset, pdMS_TO_TICKS(2500));
+			
+			const int64_t dt = esp_timer_get_time() - t0;
+			if (dt > 50000 || sentBytes != offset) {
+				ESP_LOGW(TAG,
+					"WS send: %lld ms, len=%d, sent=%d, queue=%u",
+					(long long)(dt / 1000),
+					offset,
+					sentBytes,
+					(unsigned)uxQueueMessagesWaiting(*xTX_Queue));
 			}
 		}
 		
@@ -1458,7 +1458,6 @@ static void ws_tx_task(void *pvParameters)
 			esp_err_t ret = httpd_ws_send_frame_async(rsp_arg.hd, rsp_arg.fd, &ws_pkt);
 			if (ret != ESP_OK)
 			{
-	//	    	tcp_server_resume();
 				xEventGroupClearBits( xServerEventGroup, WS_HANDLER_CONNECTED_BIT );
 	//	    	vTaskSuspend( NULL );
 
@@ -1597,7 +1596,7 @@ static bool ws_server_authenticate(esp_websocket_client_handle_t client, const c
 	const uint64_t timestamp = strtoull((const char*) digest, NULL, 10);
 
 	// init 'jwt.name'
-	fill_adapter_name((char*)digest);
+	fill_adapter_name((char*)digest, sizeof(digest));
 	
 	char* authBuff = malloc(JWT_SERILIZED_MAX_SIZE);
 
@@ -1686,7 +1685,7 @@ static void websocket_event_handler(void *handler_args, esp_event_base_t base, i
     esp_websocket_event_data_t *data = (esp_websocket_event_data_t *)event_data;
     switch (event_id) {
     case WEBSOCKET_EVENT_CONNECTED:
-        ESP_LOGI(TAG, "WEBSOCKET_EVENT_CONNECTED");
+        ESP_LOGW(TAG, "WEBSOCKET_EVENT_CONNECTED");
         ws_authenticated = false;
         ws_connected = true;
         break;
@@ -1726,7 +1725,7 @@ static void websocket_event_handler(void *handler_args, esp_event_base_t base, i
 				int offset = 0;
 
 				while (offset < totalLength
-						&& config_server_get_wifi_connected() && ws_authenticated
+						&& wifi_network_is_connected() && ws_authenticated
 						) {
 					rx_buffer.usLen = MIN(totalLength - offset, sizeof(rx_buffer.ucElement));
 					memcpy(rx_buffer.ucElement, data->data_ptr + offset, rx_buffer.usLen);
@@ -1786,12 +1785,9 @@ static void ws_server_task(void *pvParameters)
 	struct ws_server_context context = {0};
 
 wait_wifi_station:
-	xEventGroupWaitBits(
-						xServerEventGroup,   /* The event group being tested. */
-						WIFI_CONNECTED_BIT, /* The bits within the event group to wait for. */
-						pdFALSE,        /* BIT_0 & BIT_4 should be cleared before returning. */
-						pdFALSE,       /* Don't wait for both bits, either bit will do. */
-						portMAX_DELAY );/* Wait a maximum of 100ms for either bit to be set. */
+	while (!wifi_network_is_connected()) {
+		vTaskDelay(pdMS_TO_TICKS(5));
+	}
 
 	context.ws_addr = calloc(1, WS_ADDRESS_SIZE);
 	if (context.ws_addr == NULL) {
@@ -1867,7 +1863,7 @@ wait_wifi_station:
 		// esp_websocket_client_is_connected(client)
 		vTaskDelay(pdMS_TO_TICKS(10));
 
-		if (!config_server_get_wifi_connected()) {
+		if (!wifi_network_is_connected()) {
 			ws_client = NULL;
 
 			ESP_LOGW(TAG, "WiFi disconnected");
@@ -1896,12 +1892,14 @@ void config_server_start(QueueHandle_t *xTXp_Queue, QueueHandle_t *xRXp_Queue, c
 		device_id = did;
     	xTX_Queue = xTXp_Queue;
     	xRX_Queue = xRXp_Queue;
-        ESP_LOGI(TAG, "Starting webserver");
-        config_server_init();
+
+		config_server_init();
 		server = config_httpd_start();
 
+        ESP_LOGW(TAG, "Webserver started");
+
 		if((settings_get_int(CFG_WIC_HSI) & WIC_HSI_WEB) == WIC_HSI_WEB) {
-			xTaskCreate(ws_tx_task, "ws_tx_task", 1024*3, NULL, 5, &ws_tx_task_handle);
+			xTaskCreate(ws_tx_task, "ws_tx_task", 1024*3, NULL, 8, &ws_tx_task_handle);
 			xTaskCreate(ws_server_task, "ws_server_task", 1024*3, NULL, 5, NULL);
 		}
     }
@@ -1911,6 +1909,7 @@ void config_server_restart(void)
 {
 	if (server == NULL) {
 		server = config_httpd_start();
+
 		ESP_LOGW(TAG, "Webserver restarted");
 	}
 }
@@ -1918,10 +1917,11 @@ void config_server_restart(void)
 void config_server_stop(void)
 {
     if (server) {
-        ESP_LOGI(TAG, "Stopping webserver");
         httpd_stop(server);
         server = NULL;
-    }
+
+        ESP_LOGI(TAG, "Webserver stopped");
+	}
 }
 
 int8_t config_server_get_sleep_config(void)
@@ -2058,15 +2058,15 @@ int8_t config_server_mqtt_en_config(void)
 	{
 		return 0;
 	}
-	if(strcmp(device_config.mqtt_en, "enable") == 0)
-	{
-		return 1;
-	}
-	else if(strcmp(device_config.mqtt_en, "disable") == 0)
-	{
-		return 0;
-	}
-	return -1;
+	// if(strcmp(device_config.mqtt_en, "enable") == 0)
+	// {
+	// 	return 1;
+	// }
+	// else if(strcmp(device_config.mqtt_en, "disable") == 0)
+	// {
+	// 	return 0;
+	// }
+	return 0;
 }
 int8_t config_server_mqtt_elm327_log(void)
 {
@@ -2160,7 +2160,7 @@ int config_server_get_ws_status()
 		return -1; // WEB Interface not active
 	}
 	
-	if (!config_server_get_wifi_connected()) {
+	if (!wifi_network_is_connected()) {
 		return -2; // WiFi Station not connected
 	}
 	

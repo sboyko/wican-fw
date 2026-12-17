@@ -17,7 +17,7 @@ static SemaphoreHandle_t s_mutex = NULL;
 // Смещения в RAM-пуле (только для кэшируемых строк)
 enum {
     OFF_WIC_NAME = 1,
-    OFF_WS_UIN = OFF_WIC_NAME + LEN_WS_ADDR,
+    OFF_WS_UIN = OFF_WIC_NAME + LEN_WIC_NAME,
     OFF_GPS_SETT = OFF_WS_UIN + LEN_WS_UIN,
     OFF_GPS_INIT = OFF_GPS_SETT + LEN_GPS_SETT,
     TOTAL_STR_POOL = OFF_GPS_INIT + LEN_GPS_INIT,
@@ -132,7 +132,7 @@ bool settings_enciphered()
 	// first check that ordinal read returns 'canary'
 	char secret[LEN_TEST_CANARY];
 	if (settings_get_string(CFG_TEST_CANARY, secret, sizeof(secret)) != ESP_OK
-		|| memcmp(secret, s_descriptors[CFG_TEST_CANARY].nvs_key, sizeof(secret)) != 0
+		|| strcmp(secret, s_descriptors[CFG_TEST_CANARY].nvs_key) != 0
 		) {
 		return false;
 	}
@@ -369,7 +369,7 @@ esp_err_t settings_get_string(const settings_id_t id, char* out_value, const siz
 	} else {
 		char *slot = &s_str_pool[desc->str.pool_offset];
 		if (!s_loaded[id]) {
-			result = local_read_str_from_nvs(desc, slot, value_size);
+			result = local_read_str_from_nvs(desc, slot, desc->str.max_len);
 			if (result == ESP_OK) {
 				s_loaded[id] = true;
 			}
@@ -513,6 +513,10 @@ esp_err_t settings_set_blob(const settings_id_t id, const void* value)
  */
 int settings_get_by_name(const char* name, char* out_value, const size_t value_size)
 {
+	if (name == NULL || out_value == NULL || value_size == 0) {
+		return ESP_FAIL;
+	}
+
 	for (int i = 0; i < CFG_SETTINGS_COUNT; ++i) {
 		const cfg_desc_t *desc = &s_descriptors[i];
 		if (strcmp(desc->nvs_key, name) != 0) {
