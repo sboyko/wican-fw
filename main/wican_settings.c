@@ -17,7 +17,7 @@ static SemaphoreHandle_t s_mutex = NULL;
 // Смещения в RAM-пуле (только для кэшируемых строк)
 enum {
     OFF_WIC_NAME = 1,
-    OFF_WS_UIN = OFF_WIC_NAME + LEN_WS_ADDR,
+    OFF_WS_UIN = OFF_WIC_NAME + LEN_WIC_NAME,
     OFF_GPS_SETT = OFF_WS_UIN + LEN_WS_UIN,
     OFF_GPS_INIT = OFF_GPS_SETT + LEN_GPS_SETT,
     TOTAL_STR_POOL = OFF_GPS_INIT + LEN_GPS_INIT,
@@ -103,15 +103,7 @@ esp_err_t settings_init()
 	// If BLOCK_KEY3 is empty, the HMAC key will be auto-generated and burned in here.
 	esp_err_t ret = nvs_flash_init();
 
-	// If the 'nvs' partition contained old (unencrypted) data, or if the partition layout has become corrupted
-	if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-		// Erase the NVS partition in Flash (the HMAC key in eFuse remains untouched)
-		ESP_ERROR_CHECK(nvs_flash_erase());
-		// Repeat initialize — now the driver will allocate empty pages in an already encrypted state
-		ret = nvs_flash_init();
-	}
-	ESP_ERROR_CHECK(ret);
-
+	// Preserve the partition for recovery with compatible firmware.
 	s_initialized = (ret == ESP_OK);
 
 	if (s_mutex == NULL) {
@@ -132,7 +124,7 @@ bool settings_enciphered()
 	// first check that ordinal read returns 'canary'
 	char secret[LEN_TEST_CANARY];
 	if (settings_get_string(CFG_TEST_CANARY, secret, sizeof(secret)) != ESP_OK
-		|| memcmp(secret, s_descriptors[CFG_TEST_CANARY].nvs_key, sizeof(secret)) != 0
+		|| strcmp(secret, s_descriptors[CFG_TEST_CANARY].nvs_key) != 0
 		) {
 		return false;
 	}
@@ -207,6 +199,9 @@ bool settings_enciphered()
  */
 esp_err_t settings_reset(const bool eraseNvs)
 {
+	if (!s_initialized) {
+		return ESP_ERR_INVALID_STATE;
+	}
 	configASSERT(s_mutex != NULL);
 
 	if (s_mutex != NULL) {
@@ -247,6 +242,9 @@ int32_t settings_get_int(const settings_id_t id)
 		return 0;
 	}
 	const cfg_desc_t *desc = &s_descriptors[id];
+	if (!s_initialized) {
+		return desc->i32.default_val;
+	}
 
 	configASSERT(s_mutex != NULL);
 	if (s_mutex != NULL) {
@@ -369,7 +367,7 @@ esp_err_t settings_get_string(const settings_id_t id, char* out_value, const siz
 	} else {
 		char *slot = &s_str_pool[desc->str.pool_offset];
 		if (!s_loaded[id]) {
-			result = local_read_str_from_nvs(desc, slot, value_size);
+			result = local_read_str_from_nvs(desc, slot, desc->str.max_len);
 			if (result == ESP_OK) {
 				s_loaded[id] = true;
 			}
@@ -513,6 +511,10 @@ esp_err_t settings_set_blob(const settings_id_t id, const void* value)
  */
 int settings_get_by_name(const char* name, char* out_value, const size_t value_size)
 {
+	if (name == NULL || out_value == NULL || value_size == 0) {
+		return ESP_FAIL;
+	}
+
 	for (int i = 0; i < CFG_SETTINGS_COUNT; ++i) {
 		const cfg_desc_t *desc = &s_descriptors[i];
 		if (strcmp(desc->nvs_key, name) != 0) {

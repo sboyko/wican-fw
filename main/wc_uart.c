@@ -49,12 +49,12 @@ static QueueHandle_t *kline_tx_queue = NULL, *kline_rx_queue = NULL;
 static QueueHandle_t uart0_queue, uart1_queue;
 static QueueHandle_t gps_rx_queue;
 
-static UartMode request_uart_mode = UART_USB;
-static int64_t uart_mode_time = 0;
+static volatile UartMode request_uart_mode = UART_USB;
+static volatile int64_t uart_mode_time = 0;
 
 static TaskHandle_t kline_task_handle = NULL;
-static int kline_request_baud = 0;
-static int64_t kline_request_time = 0;
+static volatile int kline_request_baud = 0;
+static volatile int64_t kline_request_time = 0;
 
 static uart_config_t usb_uart_config = {
 	.data_bits = UART_DATA_8_BITS,
@@ -83,44 +83,24 @@ static uart_config_t gps_uart_config = {
 static void setup_uart_usb(const uart_port_t uart_num, const uart_config_t* const uart_config)
 {
 	if (uart_num == UART_NUM_0) {
-		// We won't use a buffer for sending data.
-		//uart_driver_install(uart_num, UART_RX_BUF_SIZE * 2, 0, 0, NULL, ESP_INTR_FLAG_LEVEL1);
-		int ret = uart_driver_install(uart_num, UART_RX_BUF_SIZE * 2, 0, 10, &uart0_queue, ESP_INTR_FLAG_LOWMED | ESP_INTR_FLAG_IRAM); // note that 'CONFIG_UART_ISR_IN_IRAM=y' in config
-		if (ret != ESP_OK) {
-			ESP_LOGE(__func__, "uart_driver_install(%d) fails (%d)", uart_num, ret);
-		}
+		ESP_ERROR_CHECK(uart_driver_install(uart_num, UART_RX_BUF_SIZE * 2, UART_RX_BUF_SIZE / 2, 10, &uart0_queue, ESP_INTR_FLAG_LOWMED | ESP_INTR_FLAG_IRAM)); // note that 'CONFIG_UART_ISR_IN_IRAM=y' in config
 
-		uart_param_config(uart_num, uart_config);
-		uart_set_pin(uart_num, 21, 20, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
+		ESP_ERROR_CHECK(uart_param_config(uart_num, uart_config));
+		ESP_ERROR_CHECK(uart_set_pin(uart_num, 21, 20, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE));
 
-		// // Enable UART RX FIFO full threshold interrupts
-		// uart_enable_intr_mask(uart_num, UART_INTR_RXFIFO_FULL|UART_INTR_RXFIFO_OVF);
-
-		uart_intr_config_t uart_intr = {
-			.intr_enable_mask = UART_RXFIFO_FULL_INT_ENA_M | UART_RXFIFO_TOUT_INT_ENA_M,
-			.rxfifo_full_thresh = 64, // Половина аппаратного 128-байтного FIFO (оптимально для длинных пакетов)
-			.rx_timeout_thresh = 3, // ~15-30 мкс тишины для мгновенного срабатывания на коротких командах
-			.txfifo_empty_intr_thresh = 10,
-		};
-		uart_intr_config(uart_num, &uart_intr);
-
+		ESP_ERROR_CHECK(uart_set_rx_full_threshold(uart_num, 64));
+		ESP_ERROR_CHECK(uart_set_rx_timeout(uart_num, 2));
+		ESP_ERROR_CHECK(uart_set_tx_empty_threshold(uart_num, 32));
 	}
 	else {
-		int ret = uart_driver_install(uart_num, UART_RX_BUF_SIZE, 0, 10, &uart1_queue, ESP_INTR_FLAG_LOWMED | ESP_INTR_FLAG_IRAM); // note that 'CONFIG_UART_ISR_IN_IRAM=y' in config
-		if (ret != ESP_OK) {
-			ESP_LOGE(__func__, "uart_driver_install(%d) fails (%d)", uart_num, ret);
-		}
+		ESP_ERROR_CHECK(uart_driver_install(uart_num, UART_RX_BUF_SIZE, 0, 10, &uart1_queue, ESP_INTR_FLAG_LOWMED | ESP_INTR_FLAG_IRAM)); // note that 'CONFIG_UART_ISR_IN_IRAM=y' in config
 
-		uart_param_config(uart_num, uart_config);
-		uart_set_pin(uart_num, 4, 5, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
+		ESP_ERROR_CHECK(uart_param_config(uart_num, uart_config));
+		ESP_ERROR_CHECK(uart_set_pin(uart_num, 4, 5, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE));
 
-		uart_intr_config_t uart_intr = {
-			.intr_enable_mask = UART_RXFIFO_FULL_INT_ENA_M | UART_RXFIFO_TOUT_INT_ENA_M,
-			.rxfifo_full_thresh = 64, // Половина аппаратного 128-байтного FIFO (оптимально для длинных пакетов)
-			.rx_timeout_thresh = 3, // ~15-30 мкс тишины для мгновенного срабатывания на коротких командах
-			.txfifo_empty_intr_thresh = 10,
-		};
-		uart_intr_config(uart_num, &uart_intr);
+		ESP_ERROR_CHECK(uart_set_rx_full_threshold(uart_num, 64));
+		ESP_ERROR_CHECK(uart_set_rx_timeout(uart_num, 2));
+		ESP_ERROR_CHECK(uart_set_tx_empty_threshold(uart_num, 32));
 	}
 }
 
@@ -129,20 +109,29 @@ static void close_uart_usb(const uart_port_t uart_num)
 	uart_driver_delete(uart_num);
 }
 
+static void uart_send_wait(int size)
+{
+	char line[24];
+	const int len = snprintf(line, sizeof(line), "WAIT_%d\r", size);
+	if (len > 0 && (size_t)len < sizeof(line)) {
+		tx_enqueue_message(*xuart_tx_queue, line, len, 1);
+	}
+}
+
 static void uart_rx_task(void *arg)
 {
-	xdev_buffer io_buffer;
-	io_buffer.dev_channel = DEV_UART;
-	uart_event_t event;
-
 	static const uart_port_t uart_num = UART_NUM_0;
+
+	static xdev_buffer io_buffer;
+	static uart_event_t event;
+
 	UartMode uart_mode = UART_USB;
 	size_t buffered_len = 0;
 	int received_bytes = 0;
 	bool uart_wait_mode = false;
 
 	while (true) {
-		if (uart_mode != UART_USB && esp_timer_get_time() - uart_mode_time > 6*1000*1000) {
+		if (uart_mode != UART_USB && esp_timer_get_time() - uart_mode_time > 6000*1000) {
 			request_uart_mode = UART_USB;  // no GPS activity for 6s
 		}
 		if (uart_mode != request_uart_mode) {
@@ -155,9 +144,10 @@ static void uart_rx_task(void *arg)
 
 		if (xQueueReceive(uart0_queue, &event, pdMS_TO_TICKS(10)) == pdTRUE) {
 			if (event.type == UART_DATA) {
+				io_buffer.dev_channel = DEV_UART;
+
 				// Вычитываем всё, что успело накопиться в кольцевом буфере драйвера
 				uart_get_buffered_data_len(uart_num, &buffered_len);
-
 				while (buffered_len > 0) {
 					io_buffer.usLen = MIN(buffered_len, sizeof(io_buffer.ucElement));
 					io_buffer.usLen = uart_read_bytes(uart_num, io_buffer.ucElement, io_buffer.usLen, 0);
@@ -165,29 +155,32 @@ static void uart_rx_task(void *arg)
 						if (uart_mode == UART_GPS) {
 							xQueueSend(gps_rx_queue, &io_buffer, pdMS_TO_TICKS(10));
 						} else {
-							if (xQueueSend(*xuart_rx_queue, &io_buffer, pdMS_TO_TICKS(5)) != pdTRUE) {
-								//break;
+							if (!process_incoming_data(&io_buffer, 5, xuart_tx_queue)) {
+								break;
 							}
 							received_bytes += io_buffer.usLen;
 						}
 					}
 
+					if (received_bytes > UART_RX_BUF_SIZE) {
+						received_bytes = 0;
+
+						const int size = elm327_rx_queue_size(xuart_rx_queue);
+						if (size >= 0) {
+							uart_send_wait(size);
+							uart_wait_mode = (size > 0);
+						} else if (size == -2) {
+							uart_wait_mode = false;
+						}
+					}
+
 					uart_get_buffered_data_len(uart_num, &buffered_len);
 				}
+			}
+			else if (event.type == UART_FIFO_OVF || event.type == UART_BUFFER_FULL) {
+				io_buffer.usLen = 0; // notify overflow
+				process_incoming_data(&io_buffer, 2, xuart_tx_queue);
 
-				if (received_bytes > UART_RX_BUF_SIZE) {
-					received_bytes = 0;
-
-					const int size = elm327_rx_queue_size(xuart_rx_queue);
-					if (size >= 0) {
-						io_buffer.usLen = sprintf((char*)io_buffer.ucElement, "WAIT_%d\r", size);
-						xQueueSend(*xuart_tx_queue, &io_buffer, pdMS_TO_TICKS(1));
-						uart_wait_mode = (size > 0);
-					} else if (size == -2) {
-						uart_wait_mode = false;
-					}
-				}
-			} else if (event.type == UART_FIFO_OVF || event.type == UART_BUFFER_FULL) {
 				// Сброс при переполнении, чтобы приём не завис
 				uart_flush_input(uart_num);
 				xQueueReset(uart0_queue);
@@ -197,9 +190,10 @@ static void uart_rx_task(void *arg)
 		if (uart_wait_mode) {
 			const int size = elm327_rx_queue_size(xuart_rx_queue);
 			if (size >= 0) {
-				io_buffer.usLen = sprintf((char*)io_buffer.ucElement, "WAIT_%d\r", size);
-				xQueueSend(*xuart_tx_queue, &io_buffer, pdMS_TO_TICKS(1));
+				uart_send_wait(size);
 				uart_wait_mode = (size > 0);
+			} else if (size == -2) {
+				uart_wait_mode = false;
 			}
 		}
 	}
@@ -207,11 +201,11 @@ static void uart_rx_task(void *arg)
 
 static void uart_tx_task(void *arg)
 {
-	const static int UART_RX_BUFFER_SIZE = UART_RX_BUF_SIZE / 2;
-	char* ws_data = malloc(UART_RX_BUFFER_SIZE); // no need to clear since task runs forever
-	xdev_buffer io_buffer;
-
 	static const uart_port_t uart_num = UART_NUM_0;
+
+	#define RX_BUFFER_SIZE (128*3)
+	static uint8_t ws_data[RX_BUFFER_SIZE];
+	xdev_tx_buffer io_buffer;
 
 	while (true) {
 	 	if (xQueueReceive(*xuart_tx_queue, &io_buffer, portMAX_DELAY) == pdTRUE) {
@@ -220,8 +214,8 @@ static void uart_tx_task(void *arg)
 				memcpy(ws_data + offset, io_buffer.ucElement, io_buffer.usLen);
 				offset += io_buffer.usLen;
 
-				if (offset + sizeof(io_buffer.ucElement) <= UART_RX_BUFFER_SIZE
-					&& xQueueReceive(*xuart_tx_queue, &io_buffer, pdMS_TO_TICKS(1)) == pdTRUE
+				if (offset + sizeof(io_buffer.ucElement) <= RX_BUFFER_SIZE
+					&& xQueueReceive(*xuart_tx_queue, &io_buffer, pdMS_TO_TICKS(0)) == pdTRUE
 					) {
 					continue;
 				}
@@ -242,12 +236,15 @@ static void uart_tx_task(void *arg)
 
 static void kline_task(void *arg)
 {
-	const static int KLINE_RX_BUFFER_SIZE = KWP_COMMAND_LENGHT + DEV_BUFFER_LENGTH;
+	static const uart_port_t uart_num = UART_NUM_1;
+
+	static const int KLINE_RX_BUFFER_SIZE = KWP_COMMAND_LENGHT + DEV_BUFFER_LENGTH;
 	char* ws_data = malloc(KLINE_RX_BUFFER_SIZE); // no need to clear since task runs forever
+
 	xdev_buffer io_buffer;
 	uart_event_t event;
+	xdev_tx_buffer tx_buffer;
 
-	static const uart_port_t uart_num = UART_NUM_1;
 	size_t buffered_len = 0;
 	int kline_baud = 0;
 	bool wait_mode = false;
@@ -276,14 +273,14 @@ static void kline_task(void *arg)
 			continue;
 		}
 
-		if (xQueueReceive(*kline_tx_queue, &io_buffer, pdMS_TO_TICKS(wait_mode ? 0 : 1)) == pdTRUE) {
+		if (xQueueReceive(*kline_tx_queue, &tx_buffer, pdMS_TO_TICKS(wait_mode ? 0 : 1)) == pdTRUE) {
 			int offset = 0;
 			while (true) {
-				memcpy(ws_data + offset, io_buffer.ucElement, io_buffer.usLen);
-				offset += io_buffer.usLen;
+				memcpy(ws_data + offset, tx_buffer.ucElement, tx_buffer.usLen);
+				offset += tx_buffer.usLen;
 
-				if (offset + sizeof(io_buffer.ucElement) <= KLINE_RX_BUFFER_SIZE
-					&& xQueueReceive(*kline_tx_queue, &io_buffer, pdMS_TO_TICKS(0)) == pdTRUE
+				if (offset + sizeof(tx_buffer.ucElement) <= KLINE_RX_BUFFER_SIZE
+					&& xQueueReceive(*kline_tx_queue, &tx_buffer, pdMS_TO_TICKS(0)) == pdTRUE
 					) {
 					continue;
 				}
@@ -344,8 +341,8 @@ void wc_uart_init(QueueHandle_t *xTXp_Queue, QueueHandle_t *xRXp_Queue, QueueHan
 
 	setup_uart_usb(UART_NUM_0, &usb_uart_config);
 
-	xTaskCreate(uart_rx_task, "uart_rx_task", 1024*2, NULL, 5, NULL);
-	xTaskCreate(uart_tx_task, "uart_tx_task", 1024*2, NULL, 5, NULL);
+	xTaskCreate(uart_rx_task, "uart_rx_task", 512*5, NULL, 8, NULL);
+	xTaskCreate(uart_tx_task, "uart_tx_task", 512*3, NULL, 8, NULL);
 }
 
 // API
@@ -356,12 +353,12 @@ bool wc_kline_set_baudrate(const int baudRate, const int parity, const int dataB
 	kline_uart_config.data_bits = (dataBits == 7 ? UART_DATA_7_BITS : UART_DATA_8_BITS);
 	kline_uart_config.stop_bits = (stopBits == 0 ? UART_STOP_BITS_1 : UART_STOP_BITS_2);
 
-	if (kline_task_handle == NULL) {
-		xTaskCreate(kline_task, "kline_task", 1024*2, NULL, 5, &kline_task_handle);
-	}
-
 	wc_kline_update(true);
 	kline_request_baud = baudRate;
+
+	if (kline_task_handle == NULL) {
+		xTaskCreate(kline_task, "kline_task", 512*3, NULL, 7, &kline_task_handle);
+	}
 
 	// 'kline_task' should have a chance to process
 	vTaskDelay(pdMS_TO_TICKS(UART_SWITCH_WAIT_TIME_MS));

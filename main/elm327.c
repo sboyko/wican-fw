@@ -124,9 +124,9 @@ static void elm327_set_default_config(bool reset_protocol)
 	if (reset_protocol)
 	{
 		//elm327_config.protocol = '6';
-		elm327_config.bitrate_index = CAN_250K;
+		elm327_config.bitrate_index = CAN_100K;
 		elm327_config.extd = 0;
-		elm327_config.terminal_resistor = 1;
+		elm327_config.terminal_resistor = 0;
 	}
 
 	elm327_config.req_timeout = 0x32; //50 ms
@@ -197,7 +197,7 @@ static esp_err_t can_tx_task(twai_message_t *message)
 
 	esp_err_t result = can_send(message, send_wait_ms);
 	while (result != ESP_OK) {
-		if ((result == ESP_FAIL || result == ESP_ERR_TIMEOUT) && --retry_count > 0) {
+		if (result == ESP_ERR_TIMEOUT && --retry_count > 0) {
 			//ESP_LOGW(TAG, "can_send() fails (repeat) , reason = 0x%04X", result);
 			vTaskDelay(one_ms);
 		} else {
@@ -345,19 +345,16 @@ static char* elm327_monitor_all(const char* command_str)
 
 static esp_err_t elm327_send_can_cmd(const char* command)
 {
-	twai_message_t txframe;
+	twai_message_t txframe = {0};
 	
 	// Initialize the data
 	memset(txframe.data, 0xAA, 8);
 	txframe.data_length_code = 8; // CAN frames always have a data length code of 8, this is different than the PCI byte (txframe.data[0])
-	txframe.self = 0;
-	txframe.rtr = 0;
 
 	const size_t arg_size = strlen(command);
 	int offset = 0;
 
 	if (arg_size == 21) { // normal Can Id
-		txframe.extd = 0;
 		txframe.identifier = elm327_parse_hex_str(command, 3);
 		offset += 3;
 	} else { // extended Can Id
@@ -710,11 +707,22 @@ static char* elm327_set_protocol(const char* command_str)
 		ESP_LOGI(TAG, "baud: %d, extd: %d, terminalR: %d", bitrate, extd, terminalR);
 	}
 
+	if (can_is_enabled()
+			&& elm327_config.bitrate_index == bitrate_to_index(bitrate)
+			&& elm327_config.extd == extd
+			&& elm327_config.terminal_resistor == terminalR) {
+
+		ESP_LOGW(TAG, "CAN already OK..");
+		return (char*)ok_str;
+	}
+
+	if (!can_disable()) {
+		return (char*)question_mark_str;
+	}
+
 	elm327_config.bitrate_index = bitrate_to_index(bitrate);
 	elm327_config.extd = extd;
 	elm327_config.terminal_resistor = terminalR;
-
-	can_disable();
 
 	can_set_bitrate(elm327_config.bitrate_index);
 	if (can_terminalR_gpio != GPIO_NUM_NC) {
@@ -821,9 +829,10 @@ static uint8_t elm327_should_receive(twai_message_t *rx_frame)
 	// }
 }
 
+/*
 static void elm327_send_flow_control_frame(twai_message_t *first_frame)
 {
-	twai_message_t txframe;
+	twai_message_t txframe = {0};
 
 	// Use the same size id as the first frame
 	txframe.extd = first_frame->extd;
@@ -870,8 +879,6 @@ static void elm327_send_flow_control_frame(twai_message_t *first_frame)
 	// Initialize the data
 	memset(txframe.data, 0xAA, 8);
 	txframe.data_length_code = 8; // CAN frames always have a data length code of 8
-	txframe.self = 0;
-	txframe.rtr = 0;
 
 	if (elm327_config.fc_mode == 0)
 	{
@@ -902,6 +909,7 @@ static void elm327_send_flow_control_frame(twai_message_t *first_frame)
 
 	can_tx_task(&txframe);
 }
+*/
 
 static TickType_t elapsedTimeMs(int64_t txtime)
 {
@@ -950,21 +958,19 @@ static void close_skip_mode()
 	}
 }
 
-static void elm327_request_wait_answer(uint8_t req_expected_rsp, twai_message_t *txframe, bool fc_less_mode, char *rsp, QueueHandle_t *queue, int (*fnHasNewData)());
+static void elm327_request_wait_answer(uint16_t req_expected_rsp, twai_message_t *txframe, bool fc_less_mode, char *rsp, QueueHandle_t *queue, int (*fnHasNewData)());
 
 /*__attribute__((optimize("O0")))*/ static void elm327_request(const char *cmd, const size_t cmd_len, bool fc_less_mode, char *rsp, QueueHandle_t *queue, int (*fnHasNewData)())
 {
-	twai_message_t txframe;
+	twai_message_t txframe = {0};
 	txframe.identifier = elm327_get_identifier();
 	txframe.extd = elm327_config.extd;//elm327_config.protocol == '7' || elm327_config.protocol == '9';
 
 	// Initialize the data
 	memset(txframe.data, 0xAA, 8);
 	txframe.data_length_code = 8;  // CAN frames always have a data length code of 8
-	txframe.rtr = 0;
-	txframe.self = 0;
 
-	uint8_t req_expected_rsp = 0xFF;
+	uint16_t req_expected_rsp = UINT16_MAX;
 
 	// If the command length is odd then the last digit is the number of frames
 	// to expect in response. This is an optimization supported by the ELM327
@@ -976,7 +982,7 @@ static void elm327_request_wait_answer(uint8_t req_expected_rsp, twai_message_t 
 		req_expected_rsp = elm327_parse_hex_char(cmd[cmd_len - 1]);
 		if(req_expected_rsp > 0x0F)
 		{
-			req_expected_rsp = 0xFF;
+			req_expected_rsp = UINT16_MAX;
 		}
 	}
 	ESP_LOGI(TAG, "req_expected_rsp = %u", req_expected_rsp);
@@ -1011,12 +1017,12 @@ static void elm327_request_wait_answer(uint8_t req_expected_rsp, twai_message_t 
 
 	elm327_waiting_answer = true;
 	if (can_tx_task(&txframe) != ESP_OK) {
-		if (req_expected_rsp != 0 && req_expected_rsp != 0xFF) {
-			elm327_waiting_answer = false;
+		elm327_waiting_answer = false;
+		if (req_expected_rsp != 0 && req_expected_rsp != UINT16_MAX) {
 			elm327_response(can_is_enabled() ? "CANERROR\r>" : "?\r>", 0, queue);
 			close_skip_mode();
-			return;
 		}
+		return;
 	}
 
 	if (req_expected_rsp != 0) {
@@ -1025,18 +1031,28 @@ static void elm327_request_wait_answer(uint8_t req_expected_rsp, twai_message_t 
 	elm327_waiting_answer = false;
 }
 
-static void elm327_request_wait_answer(uint8_t req_expected_rsp, twai_message_t *txframe, bool fc_less_mode, char *rsp, QueueHandle_t *queue, int (*fnHasNewData)())
+static void elm327_request_wait_answer(uint16_t req_expected_rsp, twai_message_t *txframe, bool fc_less_mode, char *rsp, QueueHandle_t *queue, int (*fnHasNewData)())
 {
 	TickType_t totalMs = (elm327_config.req_timeout*4.096) / portTICK_PERIOD_MS;
 	const int64_t txtime = esp_timer_get_time();
+	const int response_reset_divider = (settings_get_int(CFG_WIC_HSI) & WIC_HSI_WEB) == WIC_HSI_WEB ? 5 : 10;
+	const TickType_t deadlineMs = MAX(5000, totalMs * 2);
+
 	bool rsp_found = false;
-	uint8_t number_of_rsp = 0;
+	uint16_t number_of_rsp = 0;
 
 	uint8_t sendControlFrame = false;
 	twai_message_t rx_frame;
 
 	while (true)
 	{
+		if (elapsedTimeMs(txtime) > deadlineMs) {
+			ESP_LOGE(TAG, "Absolute response timeout");
+			elm327_response("CANERROR\r>", 0, queue);
+			close_skip_mode();
+			break;
+		}
+
 		const int64_t txtime_local = esp_timer_get_time();
 
 		if (xQueueReceive(can_rx_queue, &rx_frame, 5)) {
@@ -1054,10 +1070,10 @@ static void elm327_request_wait_answer(uint8_t req_expected_rsp, twai_message_t 
 			{
 				// This is a first frame
 				// Send a flow control response so we can get the remaining frames
-				if(elm327_config.fc_enabled)
-				{
-					elm327_send_flow_control_frame(&rx_frame);
-				}
+				//if (elm327_config.fc_enabled) {
+				//	elm327_send_flow_control_frame(&rx_frame);
+				//}
+
 				// Length of the full data is:
 				//   ((0x0F & data[0]) << 8 | data[1])
 				//
@@ -1074,7 +1090,9 @@ static void elm327_request_wait_answer(uint8_t req_expected_rsp, twai_message_t 
 				rx_frame.data[0] |= 0x40;
 				sendControlFrame = (frame_type == 0x10);
 				const uint16_t expectedLength = ((0x0F & rx_frame.data[0]) << 8 | rx_frame.data[1]);
-				req_expected_rsp = (uint8_t)(expectedLength / 7) + 1;
+				// First frame carries 6 bytes, then 7 per consecutive frame.
+				// Up to 586 frames for a 12-bit ISO-TP length.
+				req_expected_rsp = 1U + expectedLength / 7U;
 			}
 			else if (frame_type == 0x20 || frame_type == 0x60) // it can be Abit Ecu which supports fc-less mode
 			{
@@ -1094,8 +1112,8 @@ static void elm327_request_wait_answer(uint8_t req_expected_rsp, twai_message_t 
 			else if (frame_type == 0x30)
 			{
 				if (fc_less_mode) {
-					//ESP_LOGW(TAG, "skip CanTP CF (%s)", (req_expected_rsp != 0xFF && req_expected_rsp == number_of_rsp) ? "ok" : "fail");
-					assert(req_expected_rsp != 0xFF && req_expected_rsp == number_of_rsp);
+					//ESP_LOGW(TAG, "skip CanTP CF (%s)", (req_expected_rsp != UINT16_MAX && req_expected_rsp == number_of_rsp) ? "ok" : "fail");
+					assert(req_expected_rsp != UINT16_MAX && req_expected_rsp == number_of_rsp);
 					break;
 				}
 				// This is a flow control frame from an ECU
@@ -1116,7 +1134,7 @@ static void elm327_request_wait_answer(uint8_t req_expected_rsp, twai_message_t 
 				rx_frame_data_length = rx_frame.data[0];
 			}
 
-			const bool rsp_complete = (req_expected_rsp != 0xFF && req_expected_rsp == number_of_rsp);
+			const bool rsp_complete = (req_expected_rsp != UINT16_MAX && req_expected_rsp == number_of_rsp);
 
 			if (elm327_config.uds_rps_skip_size > 0
 					&& memcmp(elm327_config.uds_rps_skip_prefix, rx_frame.data, elm327_config.uds_rps_skip_size) == 0
@@ -1176,8 +1194,8 @@ static void elm327_request_wait_answer(uint8_t req_expected_rsp, twai_message_t 
 				txframe->data[1] = BS_MAX;
 				txframe->data[2] = 0x00; // zero duration between two consecutive frames
 
-				rx_frame.data[3] = 0x01; // don't send nor wait for FC frames (Abit specific)
-				rx_frame.data[4] = ~rx_frame.data[3];
+				txframe->data[3] = 0x01; // don't send nor wait for FC frames (Abit specific)
+				txframe->data[4] = ~txframe->data[3];
 
 				if (can_tx_task(txframe) != ESP_OK) {
 					elm327_response(can_is_enabled() ? "CANERROR\r>" : "?\r>", 0, queue);
@@ -1202,7 +1220,8 @@ static void elm327_request_wait_answer(uint8_t req_expected_rsp, twai_message_t 
 				elm327_response(rsp, 0, queue);
 
 				break;
-			} else if (elm327_config.uds_rps_skip_size == 0 && elapsedMs >= totalMs / 10 && fnHasNewData()) {
+			}
+			else if (elm327_config.uds_rps_skip_size == 0 && elapsedMs >= totalMs / response_reset_divider && fnHasNewData()) {
 				ESP_LOGW(TAG, "response reset by incoming data = %lu ms", elapsedMs);
 				break;
 			}
@@ -1237,9 +1256,14 @@ static void elm327_kline_send(const char *cmd, const size_t cmd_len, QueueHandle
 
 	TickType_t totalMs = (elm327_config.req_timeout*4.096) / portTICK_PERIOD_MS;
 	const int64_t txtime = esp_timer_get_time();
+	const int response_reset_divider = (settings_get_int(CFG_WIC_HSI) & WIC_HSI_WEB) == WIC_HSI_WEB ? 5 : 10;
+	const TickType_t deadlineMs = MAX(5000, totalMs * 2);
 
 	xdev_buffer xsend_buffer;
 	int echo_length = (elm327_config.kline_monoline == 1 ? kwp_bytes_count : 0);
+	if (!echo_length) {
+		strcpy(rsp, "kwf");
+	}
 	int data_length = 0;
 	int headerSize = 1;
 
@@ -1250,7 +1274,15 @@ static void elm327_kline_send(const char *cmd, const size_t cmd_len, QueueHandle
 	uint8_t rps_prefix[8];
 	uint8_t rps_prefix_size = 0;
 
-	while (true) {
+	while (true)
+	{
+		if (elapsedTimeMs(txtime) > deadlineMs) {
+			ESP_LOGE(TAG, "Absolute response timeout");
+			elm327_response("CANERROR\r>", 0, q);
+			close_skip_mode();
+			break;
+		}
+
 		const int64_t txtime_local = esp_timer_get_time();
 
 		if (xQueueReceive(*kline_rx_queue, &xsend_buffer, 5)) {
@@ -1276,8 +1308,7 @@ static void elm327_kline_send(const char *cmd, const size_t cmd_len, QueueHandle
 					xsend_buffer.usLen -= echo_length;
 					echo_length = 0;
 
-					rsp[0] = 0;
-					strcat(rsp, "kwf"); // first packet
+					strcpy(rsp, "kwf"); // first packet
 					offset = START_OFFSET;
 				}
 			}
@@ -1324,8 +1355,7 @@ static void elm327_kline_send(const char *cmd, const size_t cmd_len, QueueHandle
 
 					offset_off += (offset - START_OFFSET);
 					
-					rsp[0] = 0;
-					strcat(rsp, "kwp"); // rest packet(s)
+					strcpy(rsp, "kwp"); // rest packet(s)
 					offset = START_OFFSET;
 				}
 			}
@@ -1349,7 +1379,8 @@ static void elm327_kline_send(const char *cmd, const size_t cmd_len, QueueHandle
 				elm327_response(rsp, 0, q);
 
 				break;
-			} else if (elm327_config.uds_rps_skip_size == 0 && elapsedMs >= totalMs / 10 && fnHasNewData()) {
+			}
+			else if (elm327_config.uds_rps_skip_size == 0 && elapsedMs >= totalMs / response_reset_divider && fnHasNewData()) {
 				ESP_LOGW(TAG, "response reset by incoming data = %lu ms", elapsedMs);
 				break;
 			}
@@ -1478,6 +1509,10 @@ static void elm327_comm_send(const char *cmd, const size_t cmd_len, QueueHandle_
 			recvCount += xsend_buffer.usLen;
 
 			for (int i = 0; i < xsend_buffer.usLen; ++i) {
+				if (offset + 4 > sizeof(rsp)) {
+					elm327_response(rsp, 0, q);
+					offset = 0;
+				}
 				offset += sprintf(rsp + offset, "%02X", xsend_buffer.ucElement[i + data_offset]);
 			}
 		}
@@ -1494,6 +1529,10 @@ static void elm327_comm_send(const char *cmd, const size_t cmd_len, QueueHandle_
 			notify_recv_status();
 
 			for (int i = 0; i < xsend_buffer.usLen; ++i) {
+				if (offset + 4 > sizeof(rsp)) {
+					elm327_response(rsp, 0, q);
+					offset = 0;
+				}
 				offset += sprintf(rsp + offset, "%02X", xsend_buffer.ucElement[i]);
 			}
 		}
@@ -1574,12 +1613,21 @@ static void elm327_comm_send_async(const char *cmd, const size_t cmd_len, QueueH
 
 	TickType_t totalMs = timeoutMs;
 	const int64_t txtime = esp_timer_get_time();
+	const TickType_t deadlineMs = MAX(5000, totalMs * 2);
 
 	xdev_buffer xsend_buffer;
 	int echo_length = (elm327_config.kline_monoline == 1 ? kwp_bytes_count : 0);
 	int rsp_offset = 0;
 
-	while (true) {
+	while (true)
+	{
+		if (elapsedTimeMs(txtime) > deadlineMs) {
+			ESP_LOGE(TAG, "Absolute response timeout");
+			elm327_response("CANERROR\r>", 0, q);
+			close_skip_mode();
+			break;
+		}
+
 		const int64_t txtime_local = esp_timer_get_time();
 
 		if (xQueueReceive(*kline_rx_queue, &xsend_buffer, 5)) {
@@ -1867,7 +1915,7 @@ static void fillDeviceInformation(char* buff)
 
 	offset += sprintf(buff + offset, "mf:%d,mm:%d,", info.total_free_bytes, info.minimum_free_bytes);
 
-	char* buffer = calloc(1, LEN_WS_UIN);
+	char buffer[LEN_WS_UIN] = {0};
 	ESP_ERROR_CHECK(esp_efuse_mac_get_default((uint8_t*)buffer));
 	offset += sprintf(buff + offset, "a:%02x%02x%02x%02x%02x%02x",
 			buffer[0], buffer[1], buffer[2],
@@ -1876,11 +1924,10 @@ static void fillDeviceInformation(char* buff)
 
 	// WEB Remote Customer (optional)
 	buffer[0] = 0;
-	settings_get_string(CFG_WS_UIN, buffer, LEN_WS_UIN);
+	settings_get_string(CFG_WS_UIN, buffer, sizeof(buffer));
 	if (buffer[0] != 0) {
 		offset += sprintf(buff + offset, ",w:%s", buffer);
 	}
-	free(buffer);
 
 	strcat(buff, ")");
 }
@@ -1941,7 +1988,7 @@ void elm327_process_cmd(const uint8_t *buf, const uint8_t len, QueueHandle_t *q,
 
 	for(int i = 0; i < len; i++)
 	{
-		assert(cmd_buffer_len + 1 < sizeof(cmd_buffer));
+		assert(cmd_buffer_len < sizeof(cmd_buffer));
 
 		if((buf[i] == '\r' && cmd_buffer_len > 0) || cmd_buffer_len + 1 >= sizeof(cmd_buffer))
 		{
@@ -1990,11 +2037,18 @@ void elm327_process_cmd(const uint8_t *buf, const uint8_t len, QueueHandle_t *q,
 						char *ret_ptr = elm327_commands[j].command_interpreter(&cmd_buffer[2]);
 						if(ret_ptr != 0)
 						{
-							strcat(cmd_response, ret_ptr);
-							if (!strncmp(cmd_buffer+2, "ws", 2)) {
-								fillDeviceInformation(cmd_response + strlen(cmd_response));
-							}
 							cmd_found_flag = 1;
+
+							if (!strncmp(cmd_buffer+2, "ws", 2)) {
+								strcat(cmd_response, ret_ptr);
+								fillDeviceInformation(cmd_response + strlen(cmd_response));
+							} else if (!strncmp(cmd_buffer+2, "sp", 2) && strncmp(cmd_buffer+2, "spc", 3) != 0) {
+								fill_protocol_info(cmd_response, sizeof(cmd_response) - 10);
+								strcat(cmd_response, ret_ptr);
+							} else {
+								strcat(cmd_response, ret_ptr);
+							}
+
 							ESP_LOGI(TAG, "cmd: %s, rsp: %s", elm327_commands[j].command, cmd_response);
 							break;
 						}
@@ -2041,7 +2095,9 @@ void elm327_process_cmd(const uint8_t *buf, const uint8_t len, QueueHandle_t *q,
 			{
 				if ((cmd_buffer_len % CMD_LENGTH) != 0) {
 					ESP_LOGE(TAG, "cmd_len fail, len = %d, data = '%s'", cmd_buffer_len, cmd_buffer);
-					//assert(false);
+					cmd_buffer_len = 0;
+					elm327_response("?\r>", 0, q);
+					continue;
 				}
 
 				for (uint16_t j = 0; j + CMD_LENGTH <= cmd_buffer_len; j += CMD_LENGTH) {
@@ -2079,7 +2135,7 @@ void elm327_process_cmd(const uint8_t *buf, const uint8_t len, QueueHandle_t *q,
 	}
 }
 
-int8_t elm327_process_can_frame(const uint8_t *buf, twai_message_t *frame)
+int8_t elm327_process_can_frame(const uint8_t *buf, const size_t buf_size, twai_message_t *frame)
 {
 	const bool isElmFrame = elm327_should_receive(frame);
 	bool printFame = false;
@@ -2091,7 +2147,7 @@ int8_t elm327_process_can_frame(const uint8_t *buf, twai_message_t *frame)
 		}
 
 		if (elm327_waiting_answer) {
-			xQueueSend(can_rx_queue, frame, portMAX_DELAY);
+			xQueueSend(can_rx_queue, frame, pdMS_TO_TICKS(200));
 		} else {
 			printFame = true;
 		}

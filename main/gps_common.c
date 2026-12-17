@@ -12,7 +12,6 @@
 
 static QueueHandle_t *uart_tx_queue = NULL, *uart_rx_queue = NULL;
 static xdev_buffer rx_buffer;
-static xdev_buffer tx_buffer;
 
 static uint8_t serial_buffer[DEV_BUFFER_LENGTH * 2];
 static int serial_buffer_len = 0;
@@ -64,7 +63,7 @@ bool gps_serial_get_byte(uint8_t* symbol)
 	}
 
 	if (serial_buffer_len == 0) {
-		while (xQueuePeek(*uart_rx_queue, &rx_buffer, 5)) {
+		while (xQueuePeek(*uart_rx_queue, &rx_buffer, pdMS_TO_TICKS(5))) {
 			if (serial_buffer_len + rx_buffer.usLen >= sizeof(serial_buffer)) {
 				break;
 			}
@@ -89,27 +88,11 @@ bool gps_serial_get_byte(uint8_t* symbol)
 // Отправка строки в буфер UART.
 bool gps_serial_send_buffer(const char* str, const uint16_t length)
 {
-	if (!gps_serial_ready()) {
+	if (!gps_serial_ready() || str == NULL) {
 		return false;
 	}
 
-	const int totalLength = (length == 0 ? strlen(str) : length);
-	int offset = 0;
-
-	while (offset < totalLength) {
-		tx_buffer.usLen = MIN(totalLength - offset, sizeof(tx_buffer.ucElement));
-		memcpy(tx_buffer.ucElement, str + offset, tx_buffer.usLen);
-
-		if (xQueueSend(*uart_tx_queue, &tx_buffer, 10) != pdTRUE) {
-			ESP_LOGE(TAG, "xQueueSend() fails");
-			return false;
-		}
-		offset += tx_buffer.usLen;
-	
-		ESP_LOG_BUFFER_HEXDUMP(TAG, tx_buffer.ucElement, tx_buffer.usLen, ESP_LOG_INFO);
-	}
-
-	return true;
+	return tx_enqueue_message(*uart_tx_queue, str, length ? length : strlen(str), 10);
 }
 
 void gps_wait_enabled(const uint32_t xTicksToWait)

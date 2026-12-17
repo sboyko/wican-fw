@@ -59,10 +59,10 @@ typedef struct {
 
 
 void can_enable(void);
-void can_disable(void);
+// False if the driver is still recovering or could not be uninstalled.
+bool can_disable(void);
 void can_set_silent(uint8_t flag);
 void can_set_loopback(uint8_t flag);
-void can_set_auto_retransmit(uint8_t flag);
 void can_set_filter(uint32_t f);
 void can_set_mask(uint32_t m);
 void can_set_bitrate(uint8_t rate);

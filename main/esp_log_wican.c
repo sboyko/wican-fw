@@ -27,7 +27,7 @@ void wican_log_error(char* const buffer, int err_code, const wican_log_error_t e
 		sprintf(buffer + strlen(buffer), "_esp_%x", err_code);
 	}
 	else if (err_type == ERR_MBEDTLS_TYPE) {
-		mbedtls_strerror(err_code, buffer, ERR_DESCRIPTION_MAX_SIZE);
+		mbedtls_strerror(err_code, buffer + strlen(buffer), ERR_DESCRIPTION_MAX_SIZE);
 		sprintf(buffer + strlen(buffer), "_mbed_%04x", err_code); // note that actually 'err_code' is negative
 	}
 }
@@ -44,24 +44,29 @@ void wican_debug_mem_usage(
 ) {
 	char buff[120];
 
+	// First check the integrity of the heap, before any calls to malloc or get_info()
+	const bool heap_ok = heap_caps_check_integrity_all(false);
+	snprintf(buff, sizeof(buff), "Heap:integrity=%s\r", (heap_ok ? "Good" : "Broken"));
+	send_to_host(buff, 0, q);
+
+	if (!heap_ok) {
+		return; // Won't touch the broken heap any further, so as not to trigger a Panic.
+	}
+
 #if ( CONFIG_FREERTOS_USE_TRACE_FACILITY == 1 )
-	// Get the number of tasks
-	const uint32_t task_count = uxTaskGetNumberOfTasks();
-	// Dynamically allocate an array to hold the states
+	const UBaseType_t task_count = uxTaskGetNumberOfTasks() + 2; // gap to prevent thread racing
 	TaskStatus_t *task_status_array = malloc(task_count * sizeof(TaskStatus_t));
 	if (task_status_array != NULL) {
-		uxTaskGetSystemState(task_status_array, task_count, NULL);
-
-		for (int i = 0; i < task_count; ++i) {
-			snprintf(buff, sizeof(buff), "Task:%s|state=%d|prio=%d|mark=%d\r",
+		const UBaseType_t actual_count = uxTaskGetSystemState(task_status_array, task_count, NULL);
+		for (UBaseType_t i = 0; i < actual_count; ++i) {
+			snprintf(buff, sizeof(buff), "Task:%s|state=%d|prio=%u|mark=%u\r",
 				task_status_array[i].pcTaskName,
 				task_status_array[i].eCurrentState,
-				task_status_array[i].uxCurrentPriority,
-				(int)task_status_array[i].usStackHighWaterMark
+				(unsigned int)task_status_array[i].uxCurrentPriority,
+				(unsigned int)task_status_array[i].usStackHighWaterMark
 			);
 			send_to_host(buff, 0, q);
 		}
-		
 		free(task_status_array);
 	}
 #endif
@@ -69,14 +74,9 @@ void wican_debug_mem_usage(
 	multi_heap_info_t info = {0};
 	heap_caps_get_info(&info, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT); // internal RAM, memory capable to store data or to create new task
 
-	snprintf(buff, sizeof(buff), "Memory:alloc=%d|free=%d|largest=%d|min=%d|bl_alloc=%d|bl_free=%d\r",
+	snprintf(buff, sizeof(buff), "Memory:alloc=%zu|free=%zu|largest=%zu|min=%zu|bl_alloc=%zu|bl_free=%zu\r",
 		info.total_allocated_bytes, info.total_free_bytes, info.largest_free_block, info.minimum_free_bytes,
 		info.allocated_blocks, info.free_blocks
-	);
-	send_to_host(buff, 0, q);
-
-	snprintf(buff, sizeof(buff), "Heap:integrity=%s\r",
-		(heap_caps_check_integrity_all(false) ? "Good" : "Broken")
 	);
 	send_to_host(buff, 0, q);
 }
@@ -105,30 +105,38 @@ void wican_debug_core_dump(
 
 	static const size_t CHUNK_SIZE = DEV_BUFFER_LENGTH*2;
 	char* chunk_out = malloc(CHUNK_SIZE*2 + 1); // for '\0'
+	if (chunk_out == NULL) {
+		return;
+	}
 
-	const char *map_ptr;
+	const uint8_t *map_ptr;
 	esp_partition_mmap_handle_t map_handle;
-
-	for (size_t offset = 0; offset < size; offset += CHUNK_SIZE) {
-		const size_t to_read = (size - offset > CHUNK_SIZE) ? CHUNK_SIZE : (size - offset);
-
-		if (esp_partition_mmap(part, offset, to_read, ESP_PARTITION_MMAP_DATA, (const void **)&map_ptr, &map_handle) == ESP_OK) {
-			for (int i = 0; i < to_read; i++) {
-				sprintf(chunk_out + i*2, "%02X", map_ptr[i]);
+	const size_t elf_offset = addr - part->address; // usually exactly 20 bytes
+	bool procesed = false;
+	
+	if (esp_partition_mmap(part, elf_offset, size, ESP_PARTITION_MMAP_DATA, (const void **)&map_ptr, &map_handle) == ESP_OK) {
+		size_t offset = 0;
+		for (; offset < size; offset += CHUNK_SIZE) {
+			const size_t to_read = (size - offset > CHUNK_SIZE) ? CHUNK_SIZE : (size - offset);
+			for (size_t i = 0; i < to_read; i++) {
+				sprintf(chunk_out + i * 2, "%02X", map_ptr[offset + i]);
 			}
-			send_to_host(chunk_out, to_read*2, q);
-			send_to_host("\r", 0, q);
 
-			esp_partition_munmap(map_handle);
-		} else {
-			break;
+			chunk_out[to_read * 2] = '\r';
+			if (!send_to_host(chunk_out, to_read * 2 + 1, q)) {
+				break;
+			}
 		}
+
+		procesed = (offset >= size);
+		esp_partition_munmap(map_handle);
 	}
 
 	free(chunk_out);
 
-	// Deletes the dump so that it doesn't get processed again
-	esp_core_dump_image_erase();
+	if (procesed) {
+		esp_core_dump_image_erase(); // Deletes the dump so that it doesn't get processed again
+	}
 }
 
 void wican_debug_log_restart()
@@ -142,11 +150,11 @@ void wican_debug_log_restart()
 			|| (reason == ESP_RST_BROWNOUT);  // Просадка напряжения питания
 
 	if (is_crash) {
-		ESP_LOGE("CRASH", "Failure detected! Reason: %d, total failures: %d", reason, total_crashes);
-
 		const int32_t total_crashes = settings_get_int(CFG_CRASH_COUNTER);
 		settings_set_int(CFG_CRASH_COUNTER, total_crashes + 1);
 		settings_set_int(CFG_CRASH_REASON, (int32_t)reason);
+
+		ESP_LOGE("CRASH", "Failure detected! Reason: %d, total failures: %d", reason, total_crashes);
 	}
 }
 
@@ -179,7 +187,7 @@ void wican_debug_crash(
 ) {
 	const int total_crashes = settings_get_int(CFG_CRASH_COUNTER);
 	const esp_reset_reason_t restart_reason = esp_reset_reason();
-	const esp_reset_reason_t last_crash_reason = settings_get_int(CFG_CRASH_REASON);
+	const esp_reset_reason_t last_crash_reason = (esp_reset_reason_t)settings_get_int(CFG_CRASH_REASON);
 
 	char buff[100];
 	snprintf(buff, sizeof(buff), "Crash:total=%d|last=%s|restart=%s\r",

@@ -63,7 +63,7 @@ static bool _process_nmea_RMC(const uint8_t* data, const uint16_t dataLength, Nm
 		}
 
 		case 1: { // (1) Достоверность полученных координат ('A'-данные достоверны (OK), 'V'-ошибочные данные)
-			if (toupper(*ptr) != 'A') {
+			if (toupper((uint8_t)*ptr) != 'A') {
 				return false; // sentence does not contain valid data
 			}
 			break;
@@ -78,7 +78,7 @@ static bool _process_nmea_RMC(const uint8_t* data, const uint16_t dataLength, Nm
 		}
 
 		case 3: { // (3) Направление широты (N-север, S-юг)
-			if (toupper(*ptr) == 'S') {
+			if (toupper((uint8_t)*ptr) == 'S') {
 				msgData->m_latitude = -msgData->m_latitude;
 			}
 			break;
@@ -93,7 +93,7 @@ static bool _process_nmea_RMC(const uint8_t* data, const uint16_t dataLength, Nm
 		}
 
 		case 5: { // (5) Направление долготы (E-восток, W-запад)
-			if (toupper(*ptr) == 'W') {
+			if (toupper((uint8_t)*ptr) == 'W') {
 				msgData->m_longitude = -msgData->m_longitude;
 			}
 			break;
@@ -129,7 +129,7 @@ static void _calc_checksum(const char* str, const uint16_t strLength, char check
 {
 	const uint16_t len = (strLength == 0 ? (uint16_t)strlen(str) : strLength);
 	uint8_t cs = 0;
-	for (uint8_t i = 0; i < len && str[i] != '\0'; ++i) {
+	for (uint16_t i = 0; i < len && str[i] != '\0'; ++i) {
 		cs ^= str[i];
 	}
 
@@ -246,18 +246,16 @@ void gps_nmea_read_sentence(
 // API (for debugging)
 bool gps_nmea_debug_process_sentence(const uint8_t* data, const uint16_t dataLength, QueueHandle_t* q)
 {
-	for (uint16_t i = 0; i < dataLength; ++i) { // un-split sentence fields
-		if (data[i] == '\0') {
-			((char*)data)[i] = ',';
-		}
+	char line[sizeof("gps_debug_") + 85] = "gps_debug_";
+	const size_t header = sizeof("gps_debug_") - 1;
+	if (dataLength > sizeof(line) - header - 1) {
+		return false;
 	}
-
-	nmea_response(GPS_REPLY_HEADER, 0, q);
-	nmea_response("_debug_", 0, q);
-	nmea_response((const char*)data, dataLength, q);
-	nmea_response("\r", 0, q);
-
-	return true;
+	for (uint16_t i = 0; i < dataLength; ++i) {
+		line[header + i] = data[i] ? data[i] : ','; // un-split sentence fields
+	}
+	line[header + dataLength] = '\r';
+	return nmea_response(line, header + dataLength + 1, q);
 }
 
 // API
@@ -299,11 +297,11 @@ bool gps_nmea_process_sentence(const uint8_t* data, const uint16_t dataLength, Q
 			gps_nmea_debug_process_sentence(data, dataLength, q);
 
 			char* gps_init = calloc(1, LEN_GPS_INIT);
-			settings_get_string(CFG_GPS_INIT, gps_init, LEN_GPS_INIT);
-			if (gps_init[0] != 0) {
+			if (gps_init != NULL) {
+				settings_get_string(CFG_GPS_INIT, gps_init, LEN_GPS_INIT);
 				gps_nmea_send_commands(gps_init, q);
+				free(gps_init);
 			}
-			free(gps_init);
 			return true;
 		}
 	}
@@ -314,6 +312,10 @@ bool gps_nmea_process_sentence(const uint8_t* data, const uint16_t dataLength, Q
 // API
 void gps_nmea_send_commands(const char* commands, QueueHandle_t* q)
 {
+	if (commands == NULL || commands[0] == '\0') {
+		return;
+	}
+
 	bool fails = false;
 
 	// first symbol (that is commands[0]) should be of NMEA_START_DELIM
@@ -327,38 +329,27 @@ void gps_nmea_send_commands(const char* commands, QueueHandle_t* q)
 		}
 
 		if (endPos > i + 1) {
-			if (asteriskPos != 0 && endPos - asteriskPos == 3) {
-				if (!gps_serial_send_buffer(&commands[i - 1], endPos - i + 1)
-					|| !gps_serial_send_buffer("\r\n", 0)
-					) {
-					fails = true;
-					break;
-				} else {
-					if (q) {
-						nmea_response(GPS_REPLY_HEADER, 0, q);
-						nmea_response(&commands[i - 1], endPos - i + 1, q);
-						nmea_response("\r", 0, q);
-					}
-				}
+			// Share the command bytes between the GPS line and its host echo.
+			char line[sizeof("gps") + 85] = "gps";
+			const size_t header = sizeof("gps") - 1;
+			size_t dataLength = endPos - i + 1;
+			if (dataLength > sizeof(line) - header - 2) {
+				fails = true;
+				break;
 			}
-			else {
-				char checksum[3];
-				_calc_checksum(&commands[i], endPos - i, checksum);
-
-				if (!gps_serial_send_buffer(&commands[i - 1], endPos - i + 1)
-					|| !gps_serial_send_buffer(checksum, 3)
-					|| !gps_serial_send_buffer("\r\n", 0)
-					) {
-					fails = true;
-					break;
-				} else {
-					if (q) {
-						nmea_response(GPS_REPLY_HEADER, 0, q);
-						nmea_response(&commands[i - 1], endPos - i + 1, q);
-						nmea_response(checksum, 3, q);
-						nmea_response("\r", 0, q);
-					}
-				}
+			memcpy(line + header, &commands[i - 1], dataLength);
+			if (!asteriskPos || endPos - asteriskPos != 3) {
+				_calc_checksum(&commands[i], endPos - i, line + header + dataLength);
+				dataLength += 3;
+			}
+			line[header + dataLength] = '\r';
+			line[header + dataLength + 1] = '\n';
+			if (!gps_serial_send_buffer(line + header, dataLength + 2)) {
+				fails = true;
+				break;
+			}
+			if (q) {
+				nmea_response(line, header + dataLength + 1, q);
 			}
 			vTaskDelay(pdMS_TO_TICKS(1));
 		}
@@ -367,7 +358,6 @@ void gps_nmea_send_commands(const char* commands, QueueHandle_t* q)
 	}
 
 	if (fails) {
-		nmea_response(GPS_REPLY_HEADER, 0, q);
-		nmea_response("_fail_init\r", 0, q);
+		nmea_response("gps_fail_init\r", 0, q);
 	}
 }

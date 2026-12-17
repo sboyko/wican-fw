@@ -40,7 +40,7 @@ bool elm327_process_perm_cmd(xdev_buffer *rx_buffer);
 bool elm327_process_idle_cmd(xdev_buffer *rx_buffer);
 uint8_t elm327_perm_delay();
 void clear_perm_commands(bool close_monitor_all);
-int8_t elm327_process_can_frame(const uint8_t *buf, twai_message_t *frame);
+int8_t elm327_process_can_frame(const uint8_t *buf, const size_t buf_size, twai_message_t *frame);
 int elm327_print_canid(char *buff, twai_message_t *frame);
 
 /**

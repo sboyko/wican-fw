@@ -15,3 +15,5 @@ void wican_commands_process(
 	bool (*send_to_host)(const char*, uint32_t, QueueHandle_t *q),
 	QueueHandle_t *q
 );
+
+void wican_commands_reset();

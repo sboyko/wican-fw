@@ -56,7 +56,9 @@ typedef struct {
     esp_websocket_client_handle_t client;   /*!< esp_websocket_client_handle_t context */
     void *user_context;                     /*!< user_data context, from esp_websocket_client_config_t user_data */
     int payload_len;                        /*!< Total payload length, payloads exceeding buffer will be posted through multiple events */
+    uint32_t connection_id;                 /*!< Unique per successful handshake */
     int payload_offset;                     /*!< Actual offset for the data associated with this event */
+    bool message_end;                       /*!< Last payload chunk of the final data frame */
 } esp_websocket_event_data_t;
 
 /**
@@ -183,6 +185,10 @@ esp_err_t esp_websocket_client_destroy(esp_websocket_client_handle_t client);
  *     - (-1) if any errors
  */
 int esp_websocket_client_send(esp_websocket_client_handle_t client, const char *data, int len, TickType_t timeout);
+
+// Queue consumer only. A failed batch must not leave a gap in a live stream.
+int esp_websocket_client_send_queued(esp_websocket_client_handle_t client, uint32_t session,
+                                     const char *data, int len, TickType_t timeout);
 
 /**
  * @brief      Write binary data to the WebSocket connection (data send with WS OPCODE=02, i.e. binary)

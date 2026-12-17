@@ -30,6 +30,7 @@
 #include <mbedtls/sha256.h>
 #include <mbedtls/platform_util.h>
 #include <esp_mac.h>
+#include <esp_timer.h>
 
 #include "esp_log_wican.h"
 #include "ecc256.h"
@@ -47,7 +48,6 @@
 
 #define TAG  __func__
 
-#define WIFI_CONNECTED_BIT          BIT0
 #define WS_HANDLER_CONNECTED_BIT    BIT1
 
 static TaskHandle_t ws_tx_task_handle = NULL;
@@ -55,9 +55,9 @@ static EventGroupHandle_t xServerEventGroup = NULL;
 static QueueHandle_t xip_Queue = NULL;
 
 static QueueHandle_t *xTX_Queue, *xRX_Queue;
-static esp_websocket_client_handle_t ws_client = NULL;
-static bool ws_connected = false;
-static bool ws_authenticated = false;
+static _Atomic(esp_websocket_client_handle_t) ws_client = NULL;
+static _Atomic bool ws_connected = false;
+static _Atomic uint32_t ws_session; // zero until authentication succeeds
 
 httpd_handle_t server = NULL;
 char* device_config_file = NULL;
@@ -554,7 +554,6 @@ static esp_err_t ws_handler(httpd_req_t *req)
 //        ESP_LOGI(TAG, "Handshake done, the new connection was opened");
         rsp_arg.hd = req->handle;
         rsp_arg.fd = httpd_req_to_sockfd(req);
-//        tcp_server_suspend();
 //        vTaskResume(ws_tx_task_handle);
         xEventGroupSetBits( xServerEventGroup, WS_HANDLER_CONNECTED_BIT );
         return ESP_OK;
@@ -562,7 +561,6 @@ static esp_err_t ws_handler(httpd_req_t *req)
 
     httpd_ws_frame_t ws_pkt;
 
-    uint8_t *buf = NULL;
     memset(&ws_pkt, 0, sizeof(httpd_ws_frame_t));
     ws_pkt.type = HTTPD_WS_TYPE_TEXT;
 
@@ -575,49 +573,25 @@ static esp_err_t ws_handler(httpd_req_t *req)
     }
 //    ESP_LOGI(TAG, "frame len is %d", ws_pkt.len);
 
-    if (ws_pkt.len)
-    {
-        /* ws_pkt.len + 1 is for NULL termination as we are expecting a string */
-        buf = calloc(1, ws_pkt.len + 1);
-        if (buf == NULL)
-        {
-            ESP_LOGE(TAG, "Failed to calloc memory for buf");
-            return ESP_ERR_NO_MEM;
-        }
-        ws_pkt.payload = buf;
-        /* Set max_len = ws_pkt.len to get the frame payload */
-        ret = httpd_ws_recv_frame(req, &ws_pkt, ws_pkt.len);
-        if (ret != ESP_OK)
-        {
-            ESP_LOGE(TAG, "httpd_ws_recv_frame failed with %d", ret);
-            free(buf);
-            return ret;
-        }
-//        ESP_LOGI(TAG, "Got packet with message: %s", ws_pkt.payload);
+    if (!ws_pkt.len) {
+        return ESP_OK;
     }
-//    ESP_LOGI(TAG, "Packet type: %d", ws_pkt.type);
-
-    static xdev_buffer rx_buffer;
-    memcpy(rx_buffer.ucElement, ws_pkt.payload, ws_pkt.len);
-    rx_buffer.dev_channel = DEV_WIFI_WS;
+    if (ws_pkt.len > DEV_BUFFER_LENGTH) {
+        return ESP_ERR_INVALID_SIZE;
+    }
+    xdev_buffer rx_buffer = {
+        .dev_channel = DEV_WIFI_WS,
+    };
+    ws_pkt.payload = rx_buffer.ucElement;
+    ret = httpd_ws_recv_frame(req, &ws_pkt, sizeof(rx_buffer.ucElement));
+    if (ret != ESP_OK) {
+        return ret;
+    }
     rx_buffer.usLen = ws_pkt.len;
-
-    xQueueSend( *xRX_Queue, ( void * ) &rx_buffer, portMAX_DELAY );
-//    ws_send(rsp_arg, &ws_pkt);
-//    if (ws_pkt.type == HTTPD_WS_TYPE_TEXT &&
-//        strcmp((char*)ws_pkt.payload,"Trigger async") == 0)
-//    {
-//        free(buf);
-//        return trigger_async_send(req->handle, req);
-//    }
-//
-//    ret = httpd_ws_send_frame(req, &ws_pkt);
-//    if (ret != ESP_OK)
-//    {
-//        ESP_LOGE(TAG, "httpd_ws_send_frame failed with %d", ret);
-//    }
-    free(buf);
-    return ret;
+	if (!process_incoming_data(&rx_buffer, 100, xTX_Queue)) {
+        return ESP_ERR_TIMEOUT;
+    }
+    return ESP_OK;
 }
 
 /* Handler to upload a file onto the server */
@@ -1205,23 +1179,6 @@ config_error:
 
 }
 
-void config_server_wifi_connected(bool flag)
-{
-	if(flag)
-	{
-		xEventGroupSetBits( xServerEventGroup, WIFI_CONNECTED_BIT );
-	}
-	else
-	{
-		xEventGroupClearBits( xServerEventGroup, WIFI_CONNECTED_BIT );
-	}
-}
-
-static bool config_server_get_wifi_connected(void)
-{
-	return WIFI_CONNECTED_BIT == (xEventGroupGetBits(xServerEventGroup) & WIFI_CONNECTED_BIT);
-}
-
 void config_server_set_sta_ip(char* ip)
 {
 	xQueueOverwrite(xip_Queue, ip);
@@ -1267,7 +1224,6 @@ static void config_server_init()
     if(xServerEventGroup == NULL)
     {
     	xServerEventGroup = xEventGroupCreate();
-    	config_server_wifi_connected(0);
     }
 
     if(xip_Queue == NULL)
@@ -1415,12 +1371,14 @@ static httpd_handle_t config_httpd_start()
     return NULL;
 }
 
+#define TX_BUF_SIZE 1380 // 1380 байт из-за хедеров (или 1380 для wss:// и 1420 для ws://)
+
 static void ws_tx_task(void *pvParameters)
 {
-	const static int TCP_BUF_SIZE = 1380; // 1380 байт из-за хедеров (или 1380 для wss:// и 1420 для ws://)
-	char* ws_data = malloc(TCP_BUF_SIZE); // no need to clear since task runs forever
+	char *ws_data = pvParameters;
+	uint32_t failed_session = 0;
 
-	xdev_buffer tx_buffer;
+	xdev_tx_buffer tx_buffer;
 	httpd_ws_frame_t ws_pkt = {
 		.type = HTTPD_WS_TYPE_TEXT,
 	};
@@ -1431,23 +1389,49 @@ static void ws_tx_task(void *pvParameters)
 			continue;
 		}
 
-		if (config_server_get_wifi_connected() && ws_authenticated) {
+		const uint32_t session = ws_session;
+		if (session && session != failed_session && wifi_network_is_connected()) {
+
+			const int64_t deadline = esp_timer_get_time() + 4500;
+
 			int offset = 0;
 			while (true) {
 				memcpy(ws_data + offset, tx_buffer.ucElement, tx_buffer.usLen);
 				offset += tx_buffer.usLen;
 
-				if (offset + sizeof(tx_buffer.ucElement) <= TCP_BUF_SIZE
-					&& xQueueReceive(*xTX_Queue, &tx_buffer, pdMS_TO_TICKS(3)) == pdTRUE
-					) {
-					continue;
+				if (offset + sizeof(tx_buffer.ucElement) > TX_BUF_SIZE) {
+					break;
 				}
-				break;
+
+				const int64_t remain = deadline - esp_timer_get_time();
+
+				TickType_t wait = 0;
+				if (remain > 0 && offset < TX_BUF_SIZE / 2) {
+					wait = pdMS_TO_TICKS((remain + 999) / 1000);
+				}
+
+				if (xQueueReceive(*xTX_Queue, &tx_buffer, wait) != pdTRUE) {
+					break;
+				}
 			}
 
-			const int sentBytes = esp_websocket_client_send(ws_client, ws_data, offset, pdMS_TO_TICKS(100));
-			if (sentBytes < 0) {
-				ESP_LOGE(TAG, "esp_websocket_client_send() fails");
+			const int64_t t0 = esp_timer_get_time();
+
+			const int sentBytes = esp_websocket_client_send_queued(ws_client, session, ws_data, offset, pdMS_TO_TICKS(2000));
+			if (sentBytes != offset) {
+				// The client handles safe retries and requests disconnect on failure.
+				// Suppress further sends until a new connection ID is published.
+				failed_session = session;
+			}
+
+			const int64_t dt = esp_timer_get_time() - t0;
+			if (dt > 50000 || sentBytes != offset) {
+				ESP_LOGW(TAG,
+					"WS send: %lld ms, len=%d, sent=%d, queue=%u",
+					(long long)(dt / 1000),
+					offset,
+					sentBytes,
+					(unsigned)uxQueueMessagesWaiting(*xTX_Queue));
 			}
 		}
 		
@@ -1458,7 +1442,6 @@ static void ws_tx_task(void *pvParameters)
 			esp_err_t ret = httpd_ws_send_frame_async(rsp_arg.hd, rsp_arg.fd, &ws_pkt);
 			if (ret != ESP_OK)
 			{
-	//	    	tcp_server_resume();
 				xEventGroupClearBits( xServerEventGroup, WS_HANDLER_CONNECTED_BIT );
 	//	    	vTaskSuspend( NULL );
 
@@ -1515,6 +1498,10 @@ static char* base64urlEncoding(const void* data, const size_t dataLengh)
 	}
 
 	char* outputData = (char*)malloc(sizeof(unsigned char) * (destLength + 1));
+	if (outputData == NULL) {
+		ESP_LOGE(TAG, "malloc(%d bytes) fails", destLength + 1);
+		return NULL;
+	}
 	outputData[destLength] = 0; // so that it can be interpreted like null-terminated string
 
 	if (mbedtls_base64_encode((unsigned char*)outputData, destLength, &destLength, (const unsigned char*)data, dataLengh) != 0) {
@@ -1597,9 +1584,14 @@ static bool ws_server_authenticate(esp_websocket_client_handle_t client, const c
 	const uint64_t timestamp = strtoull((const char*) digest, NULL, 10);
 
 	// init 'jwt.name'
-	fill_adapter_name((char*)digest);
+	fill_adapter_name((char*)digest, sizeof(digest));
 	
 	char* authBuff = malloc(JWT_SERILIZED_MAX_SIZE);
+	if (authBuff == NULL) {
+		ESP_LOGE(TAG, "malloc(%d bytes) fails", JWT_SERILIZED_MAX_SIZE);
+		free(nonceEnc);
+		return false;
+	}
 
 	int realSize = snprintf(authBuff, JWT_SERILIZED_MAX_SIZE, jwtPayload,
 			signature, uid, (int64_t)seconds, digest, nonceEnc, REMOTE_TYPE_CLIENT, timestamp);
@@ -1641,12 +1633,15 @@ static bool ws_server_authenticate(esp_websocket_client_handle_t client, const c
 		unsigned char random[EOL__NUM_ECC_DIGITS];
 		esp_fill_random(random, sizeof(random));
 
-		uint8_t* pkey = malloc(LEN_WS_PRK);
-		settings_get_blob(CFG_WS_PRK, pkey);
+		uint8_t pkey[LEN_WS_PRK];
+		if (settings_get_blob(CFG_WS_PRK, pkey) != ESP_OK) {
+			ESP_LOGE(TAG, "settings_get_blob(CFG_WS_PRK) fails");
+			free(authBuff);
+			return false;
+		}
 
 		const int result = ecdsa_sign(signature, signature + EOL__NUM_ECC_DIGITS, pkey, random, digest);
 		mbedtls_platform_zeroize(pkey, LEN_WS_PRK);
-		free(pkey);
 
 		if (result != 1) {
 			ESP_LOGE(TAG, "ecdsa_sign() fails, repeat");
@@ -1668,11 +1663,12 @@ static bool ws_server_authenticate(esp_websocket_client_handle_t client, const c
 
 	free(signatureEnc);
 
-	ESP_LOGW(TAG, "Authentication done: %s (length = %d)", authBuff, strlen(authBuff));
-
 	if (esp_websocket_client_send(client, authBuff, strlen(authBuff), pdMS_TO_TICKS(CONFIG_ESP_TASK_WDT_TIMEOUT_S * 1000)) != strlen(authBuff)) {
 		ESP_LOGE(TAG, "esp_websocket_client_send() fails");
+		free(authBuff);
+		return false;
 	}
+	ESP_LOGW(TAG, "Authentication done, token len: %d bytes", strlen(authBuff));
 
 	free(authBuff);
 	return true;
@@ -1680,19 +1676,23 @@ static bool ws_server_authenticate(esp_websocket_client_handle_t client, const c
 
 static void websocket_event_handler(void *handler_args, esp_event_base_t base, int32_t event_id, void *event_data)
 {
-	static xdev_buffer rx_buffer;
-	rx_buffer.dev_channel = DEV_WIFI_WS;
+	// Single cloud client. Only the timestamp challenge needs reassembly.
+	static char challenge[31]; // ws_server_authenticate reads at most 31 bytes
+	static size_t challenge_len;
+	static bool discard_message;
 
     esp_websocket_event_data_t *data = (esp_websocket_event_data_t *)event_data;
     switch (event_id) {
     case WEBSOCKET_EVENT_CONNECTED:
-        ESP_LOGI(TAG, "WEBSOCKET_EVENT_CONNECTED");
-        ws_authenticated = false;
+        challenge_len = 0;
+        discard_message = false;
+        ESP_LOGW(TAG, "WEBSOCKET_EVENT_CONNECTED");
+        ws_session = 0;
         ws_connected = true;
         break;
     case WEBSOCKET_EVENT_DISCONNECTED:
         ESP_LOGW(TAG, "WEBSOCKET_EVENT_DISCONNECTED");
-        ws_authenticated = false;
+        ws_session = 0;
         ws_connected = false;
         notify_connection_closed(DEV_WIFI_WS);
         break;
@@ -1705,7 +1705,7 @@ static void websocket_event_handler(void *handler_args, esp_event_base_t base, i
 			break; // will be handled by websocket_client implementation
 		} else if (data->op_code == WS_TRANSPORT_OPCODES_CLOSE) {
 			ESP_LOGI(TAG, "Received close frame");
-			ws_authenticated = false;
+			ws_session = 0;
 			ws_connected = false;
 			notify_connection_closed(DEV_WIFI_WS);
 			break; // will be handled by websocket_client implementation
@@ -1716,31 +1716,44 @@ static void websocket_event_handler(void *handler_args, esp_event_base_t base, i
         ESP_LOGI(TAG, "Received=%.*s", data->data_len, (char *)data->data_ptr);
         //ESP_LOGI(TAG, "Total payload length=%d, data_len=%d, current payload offset=%d\r\n", data->payload_len, data->data_len, data->payload_offset);
 
-		if (data->op_code == WS_TRANSPORT_OPCODES_TEXT || data->op_code == WS_TRANSPORT_OPCODES_BINARY) {
-			if (!ws_authenticated) {
-				assert(data->data_len == data->payload_len);
-
-				ws_authenticated = ws_server_authenticate(data->client, data->data_ptr, data->data_len);
-			} else {
-				const int totalLength = data->data_len;
-				int offset = 0;
-
-				while (offset < totalLength
-						&& config_server_get_wifi_connected() && ws_authenticated
-						) {
-					rx_buffer.usLen = MIN(totalLength - offset, sizeof(rx_buffer.ucElement));
-					memcpy(rx_buffer.ucElement, data->data_ptr + offset, rx_buffer.usLen);
-					if (xQueueSend( *xRX_Queue, &rx_buffer, pdMS_TO_TICKS(2000) ) != pdTRUE) {
-						ESP_LOGE(TAG, "xQueueSend() fails");
-						break;
-					}
-					offset += rx_buffer.usLen;
-				
-					ESP_LOG_BUFFER_HEXDUMP(TAG, rx_buffer.ucElement, rx_buffer.usLen, ESP_LOG_INFO);
-				}
+		if (data->op_code != WS_TRANSPORT_OPCODES_TEXT &&
+				data->op_code != WS_TRANSPORT_OPCODES_BINARY &&
+				data->op_code != WS_TRANSPORT_OPCODES_CONT) {
+			break;
+		}
+		if (!ws_session) {
+			const size_t n = MIN((size_t)data->data_len, sizeof(challenge) - challenge_len);
+			if (n) {
+				memcpy(challenge + challenge_len, data->data_ptr, n);
+				challenge_len += n;
 			}
+			if (data->message_end) {
+				if (ws_server_authenticate(data->client, challenge, challenge_len)) {
+					ws_session = data->connection_id;
+				}
+				challenge_len = 0;
+			}
+			break;
 		}
 
+		// Stream data to the existing parser without allocating a message buffer.
+		if (!wifi_network_is_connected() || ws_session != data->connection_id) {
+			discard_message = true;
+		}
+		xdev_buffer rx_buffer = { .dev_channel = DEV_WIFI_WS };
+		int offset = 0;
+		while (!discard_message && offset < data->data_len) {
+			rx_buffer.usLen = MIN(data->data_len - offset, sizeof(rx_buffer.ucElement));
+			memcpy(rx_buffer.ucElement, data->data_ptr + offset, rx_buffer.usLen);
+			if (!process_incoming_data(&rx_buffer, 100, xTX_Queue)) {
+				discard_message = true;
+				break;
+			}
+			offset += rx_buffer.usLen;
+		}
+		if (data->message_end) {
+			discard_message = false;
+		}
         break;
     case WEBSOCKET_EVENT_ERROR:
         ESP_LOGE(TAG, "WEBSOCKET_EVENT_ERROR");
@@ -1757,8 +1770,6 @@ static const size_t WS_ADDRESS_SIZE = 256;
 
 static void ws_server_task_reset(struct ws_server_context* context)
 {
-	static const TickType_t WEBSOCKET_RECONNECT_TIMEOUT = pdMS_TO_TICKS(5*1000);
-
 	if (context->ws_addr) {
 		mbedtls_platform_zeroize(context->ws_addr, WS_ADDRESS_SIZE);
 		free(context->ws_addr);
@@ -1771,6 +1782,7 @@ static void ws_server_task_reset(struct ws_server_context* context)
 	}
 
 	if (context->client) {
+		ws_session = 0;
 		const esp_err_t resCode = esp_websocket_client_destroy(context->client);
 		if (resCode != ESP_OK) {
 			ESP_LOGE(TAG, "esp_websocket_client_destroy() fails = %d", (int) resCode);
@@ -1778,7 +1790,7 @@ static void ws_server_task_reset(struct ws_server_context* context)
 		context->client = NULL;
 	}
 
-	vTaskDelay(WEBSOCKET_RECONNECT_TIMEOUT);
+	vTaskDelay(pdMS_TO_TICKS(100));
 }
 
 static void ws_server_task(void *pvParameters)
@@ -1786,12 +1798,9 @@ static void ws_server_task(void *pvParameters)
 	struct ws_server_context context = {0};
 
 wait_wifi_station:
-	xEventGroupWaitBits(
-						xServerEventGroup,   /* The event group being tested. */
-						WIFI_CONNECTED_BIT, /* The bits within the event group to wait for. */
-						pdFALSE,        /* BIT_0 & BIT_4 should be cleared before returning. */
-						pdFALSE,       /* Don't wait for both bits, either bit will do. */
-						portMAX_DELAY );/* Wait a maximum of 100ms for either bit to be set. */
+	while (!wifi_network_is_connected()) {
+		vTaskDelay(pdMS_TO_TICKS(5));
+	}
 
 	context.ws_addr = calloc(1, WS_ADDRESS_SIZE);
 	if (context.ws_addr == NULL) {
@@ -1829,10 +1838,10 @@ wait_wifi_station:
 		context.websocket_cfg->skip_cert_common_name_check = true; // mandatory for 'wss:'
 	}
 
-	ws_authenticated = false;
+	ws_session = 0;
 	ws_connected = false;
 
-	ESP_LOGI(TAG, "WebSocket connecting to %s...", context.websocket_cfg->uri);
+	ESP_LOGW(TAG, "WebSocket connecting to %s...", context.websocket_cfg->uri);
 
 	context.client = esp_websocket_client_init(context.websocket_cfg);
 	if (context.client == NULL) {
@@ -1867,8 +1876,10 @@ wait_wifi_station:
 		// esp_websocket_client_is_connected(client)
 		vTaskDelay(pdMS_TO_TICKS(10));
 
-		if (!config_server_get_wifi_connected()) {
+		if (!wifi_network_is_connected()) {
+			ws_session = 0;
 			ws_client = NULL;
+			notify_connection_closed(DEV_WIFI_WS);
 
 			ESP_LOGW(TAG, "WiFi disconnected");
 
@@ -1896,12 +1907,19 @@ void config_server_start(QueueHandle_t *xTXp_Queue, QueueHandle_t *xRXp_Queue, c
 		device_id = did;
     	xTX_Queue = xTXp_Queue;
     	xRX_Queue = xRXp_Queue;
-        ESP_LOGI(TAG, "Starting webserver");
-        config_server_init();
+
+		config_server_init();
 		server = config_httpd_start();
 
+        ESP_LOGW(TAG, "Webserver started");
+
 		if((settings_get_int(CFG_WIC_HSI) & WIC_HSI_WEB) == WIC_HSI_WEB) {
-			xTaskCreate(ws_tx_task, "ws_tx_task", 1024*3, NULL, 5, &ws_tx_task_handle);
+			char *batch = malloc(TX_BUF_SIZE);
+			if (!batch || xTaskCreate(ws_tx_task, "ws_tx_task", 1024*3, batch, 8, &ws_tx_task_handle) != pdPASS) {
+				free(batch);
+				ESP_LOGE(TAG, "Cannot start WS TX");
+				return;
+			}
 			xTaskCreate(ws_server_task, "ws_server_task", 1024*3, NULL, 5, NULL);
 		}
     }
@@ -1911,6 +1929,7 @@ void config_server_restart(void)
 {
 	if (server == NULL) {
 		server = config_httpd_start();
+
 		ESP_LOGW(TAG, "Webserver restarted");
 	}
 }
@@ -1918,10 +1937,11 @@ void config_server_restart(void)
 void config_server_stop(void)
 {
     if (server) {
-        ESP_LOGI(TAG, "Stopping webserver");
         httpd_stop(server);
         server = NULL;
-    }
+
+        ESP_LOGI(TAG, "Webserver stopped");
+	}
 }
 
 int8_t config_server_get_sleep_config(void)
@@ -2058,15 +2078,15 @@ int8_t config_server_mqtt_en_config(void)
 	{
 		return 0;
 	}
-	if(strcmp(device_config.mqtt_en, "enable") == 0)
-	{
-		return 1;
-	}
-	else if(strcmp(device_config.mqtt_en, "disable") == 0)
-	{
-		return 0;
-	}
-	return -1;
+	// if(strcmp(device_config.mqtt_en, "enable") == 0)
+	// {
+	// 	return 1;
+	// }
+	// else if(strcmp(device_config.mqtt_en, "disable") == 0)
+	// {
+	// 	return 0;
+	// }
+	return 0;
 }
 int8_t config_server_mqtt_elm327_log(void)
 {
@@ -2160,7 +2180,7 @@ int config_server_get_ws_status()
 		return -1; // WEB Interface not active
 	}
 	
-	if (!config_server_get_wifi_connected()) {
+	if (!wifi_network_is_connected()) {
 		return -2; // WiFi Station not connected
 	}
 	
@@ -2168,10 +2188,9 @@ int config_server_get_ws_status()
 		return -3; // WS Session not started (internal error)
 	}
 
-	char* ws_uin = calloc(1, LEN_WS_UIN);
-	settings_get_string(CFG_WS_UIN, ws_uin, LEN_WS_UIN);
+	char ws_uin[LEN_WS_UIN] = {0};
+	settings_get_string(CFG_WS_UIN, ws_uin, sizeof(ws_uin));
 	const bool initialized = (ws_uin[0] != 0);
-	free(ws_uin);
 
 	if (!initialized) {
 		return -4; // WS Client data not initialized
@@ -2181,7 +2200,7 @@ int config_server_get_ws_status()
 		return -5; // WS Client not connected to Server
 	}
 	
-	if (!ws_authenticated) {
+	if (!ws_session) {
 		return -6; // WS Client not authenticated on Server
 	}
 
