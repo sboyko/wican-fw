@@ -796,8 +796,8 @@ void app_main(void)
 	gpio_set_level(PRGEN_GPIO_NUM, 1); // PRGEN 'off'
 
 	xMsg_Rx_Queue = xQueueCreate(WICAN_RX_QUEUE_SIZE, sizeof( xdev_buffer) ); // common RX queue
-	xMsg_Tx_Queue = xQueueCreate(32, sizeof( xdev_buffer) ); // TCP TX queue
-	xmsg_ws_tx_queue = xQueueCreate(64, sizeof( xdev_buffer) ); // WS TX queue
+	xMsg_Tx_Queue = xQueueCreate(48, sizeof( xdev_buffer) ); // TCP TX queue
+	xmsg_ws_tx_queue = xQueueCreate(48, sizeof( xdev_buffer) ); // WS TX queue
 
 	const esp_partition_t *running = esp_ota_get_running_partition();
 	esp_ota_img_states_t ota_state;
@@ -932,7 +932,7 @@ void app_main(void)
 		fill_adapter_name(ble_uid, sizeof(ble_uid));
 
 		uint32_t pass = settings_get_int(CFG_BLE_PASS);
-		xmsg_ble_tx_queue = xQueueCreate(64, sizeof( xdev_buffer) ); // BLE TX queue
+		xmsg_ble_tx_queue = xQueueCreate(48, sizeof( xdev_buffer) ); // BLE TX queue
 		ble_init(&xmsg_ble_tx_queue, &xMsg_Rx_Queue, pass, ble_uid);
 	}
 

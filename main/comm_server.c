@@ -135,7 +135,7 @@ wait_skt_tx:
 		}
 
 		int offset = 0;
-		const int64_t deadline = esp_timer_get_time() + 3000;
+		const int64_t deadline = esp_timer_get_time() + 3500;
 
 		while (true) {
 			memcpy(ws_data + offset, tx_buffer.ucElement, tx_buffer.usLen);
