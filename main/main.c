@@ -914,15 +914,19 @@ void app_main(void)
 //	}
 
 
-	wifi_network_init();
+    const uint32_t wic_hsi = settings_get_int(CFG_WIC_HSI);
 
-	if((settings_get_int(CFG_WIC_HSI) & WIC_HSI_WIFI) == WIC_HSI_WIFI)
+    if ((wic_hsi & (WIC_HSI_WIFI | WIC_HSI_WEB)) != 0) {
+		wifi_network_init();
+    }
+
+	if((wic_hsi & WIC_HSI_WIFI) == WIC_HSI_WIFI)
 	{
 		tcp_server_init(settings_get_int(CFG_WIFI_AP_PORT), &xMsg_Tx_Queue, &xMsg_Rx_Queue,
 			settings_get_int(CFG_WIFI_AP_PROTO));
 	}
 
-	if((settings_get_int(CFG_WIC_HSI) & WIC_HSI_BLE) == WIC_HSI_BLE)
+	if((wic_hsi & WIC_HSI_BLE) == WIC_HSI_BLE)
 	{
 		char ble_uid[32]; // sync with wifi_ap_config_t.ssid[32] from 'esp_wifi_types_generic.h'
 		fill_adapter_name(ble_uid, sizeof(ble_uid));

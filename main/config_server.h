@@ -66,8 +66,6 @@ void config_server_stop(void);
 
 int8_t config_server_get_can_rate(void);
 int8_t config_server_get_can_mode(void);
-void config_server_wifi_connected(bool flag);
-//bool config_server_get_wifi_connected(void);
 void config_server_set_sta_ip(char* ip);
 void config_server_get_sta_ip(char* ip);
 int8_t config_server_protocol(void);
