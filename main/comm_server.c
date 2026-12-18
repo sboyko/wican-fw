@@ -154,6 +154,8 @@ wait_skt_tx:
 			}
 
 			int timeoutRetries = 2;
+			int nomemRetries = 10;
+
 			int to_write = offset;
 			while (to_write > 0)
 			{
@@ -165,8 +167,8 @@ wait_skt_tx:
 					} else if (errno == ENOMEM) {
 						ESP_LOGE(TAG, "Error occurred during sending: ENOMEM");
 
-						timeoutRetries -= 1;
-						if (timeoutRetries > 0) {
+						nomemRetries -= 1;
+						if (nomemRetries > 0) {
 							vTaskDelay(pdMS_TO_TICKS(3));
 							continue; // retry sending
 						}
@@ -400,15 +402,24 @@ accept_socket:
 					  portMAX_DELAY );/* Wait a maximum of 100ms for either bit to be set. */
 			xEventGroupClearBits( xSocketEventGroup, PORT_OPEN_BIT );
 			ESP_LOGW(TAG, "Socket disconnected...");
-			notify_connection_closed(DEV_WIFI);
 
 			const int current_sock = sock;
 			sock = -1;
     	    atomic_fetch_add(&tcp_session_id, 1);
 			vTaskDelay(pdMS_TO_TICKS(3));
 
+			struct linger linger_cfg = {
+				.l_onoff = 1,
+				.l_linger = 0
+			};
+			if (setsockopt(current_sock, SOL_SOCKET, SO_LINGER, &linger_cfg, sizeof(linger_cfg)) != 0) {
+				ESP_LOGE(TAG, "SO_LINGER fails: %d", errno);
+			}
+
 			shutdown(current_sock, SHUT_RDWR);
 			close(current_sock);
+
+			notify_connection_closed(DEV_WIFI);
 		}
 		else
 		{
