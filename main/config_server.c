@@ -1436,9 +1436,18 @@ static void ws_tx_task(void *pvParameters)
 				}
 			}
 
-			const int sentBytes = esp_websocket_client_send(ws_client, ws_data, offset, pdMS_TO_TICKS(500));
-			if (sentBytes != offset) {
-				ESP_LOGE(TAG, "WS send failed: sent=%d expected=%d", sentBytes, offset);
+			const int64_t t0 = esp_timer_get_time();
+
+			const int sentBytes = esp_websocket_client_send(ws_client, ws_data, offset, pdMS_TO_TICKS(2500));
+			
+			const int64_t dt = esp_timer_get_time() - t0;
+			if (dt > 50000 || sentBytes != offset) {
+				ESP_LOGW(TAG,
+					"WS send: %lld ms, len=%d, sent=%d, queue=%u",
+					(long long)(dt / 1000),
+					offset,
+					sentBytes,
+					(unsigned)uxQueueMessagesWaiting(*xTX_Queue));
 			}
 		}
 		
