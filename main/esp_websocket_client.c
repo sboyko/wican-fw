@@ -111,6 +111,7 @@ struct esp_websocket_client {
     bool                        run;
     bool                        wait_for_pong_resp;
     bool                        ready_to_send;
+	uint32_t                    connection_id;
     EventGroupHandle_t          status_bits;
     xSemaphoreHandle            lock;
     char                        *rx_buffer;
@@ -554,12 +555,16 @@ static esp_err_t esp_websocket_client_recv(esp_websocket_client_handle_t client)
         xSemaphoreGiveRecursive(client->lock);
 
         esp_websocket_client_dispatch_event(client, WEBSOCKET_EVENT_DATA, client->rx_buffer, rlen);
-        client->payload_offset += rlen;
 
         if (xSemaphoreTakeRecursive(client->lock, portMAX_DELAY) != pdPASS) {
             ESP_LOGE(TAG, "Failed to acquire client lock, canceling recv()");
             return ESP_FAIL;
         }
+
+		if (!client->run || client->state != WEBSOCKET_STATE_CONNECTED) {
+			return ESP_OK;
+		}
+        client->payload_offset += rlen;
     } while (client->payload_offset < client->payload_len);
 
     // if a PING message received -> send out the PONG, this will not work for PING messages with payload longer than buffer len
@@ -624,6 +629,7 @@ static void esp_websocket_client_task(void *pv)
                 }
                 ESP_LOGW(TAG, "Transport connected to %s://%s:%d/%s", client->config->scheme, client->config->host, client->config->port, client->config->path);
 
+				client->connection_id += 1;
                 client->state = WEBSOCKET_STATE_CONNECTED;
                 client->wait_for_pong_resp = false;
                 client->ping_tick_ms = _tick_get_ms();
@@ -732,8 +738,11 @@ static void esp_websocket_client_task(void *pv)
     ESP_LOGW(TAG, "exiting task..");
 
     esp_transport_close(client->transport);
-    xEventGroupSetBits(client->status_bits, STOPPED_BIT);
     client->state = WEBSOCKET_STATE_UNKNOW;
+	client->run = false;
+
+    xEventGroupSetBits(client->status_bits, STOPPED_BIT);
+
     vTaskDelete(NULL);
 }
 
@@ -858,6 +867,7 @@ int esp_websocket_client_send_bin(esp_websocket_client_handle_t client, const ch
     return esp_websocket_client_send_with_opcode(client, WS_TRANSPORT_OPCODES_BINARY, (const uint8_t *)data, len, timeout);
 }
 
+/*
 static int esp_websocket_client_send_with_opcode(esp_websocket_client_handle_t client, ws_transport_opcodes_t opcode, const uint8_t *data, int len, TickType_t timeout)
 {
     int need_write = len;
@@ -931,6 +941,181 @@ unlock_and_return:
 
     xSemaphoreGiveRecursive(client->lock);
 
+    return ret;
+}
+*/
+
+#define WS_TX_POLL_MS       20
+#define WS_TX_WRITE_MS     100
+#define WS_TX_YIELD_MS       1
+
+static int esp_websocket_client_send_with_opcode(esp_websocket_client_handle_t client, ws_transport_opcodes_t opcode, const uint8_t *data, int len, TickType_t timeout)
+{
+    if (client == NULL || len < 0 ||
+        (len > 0 && data == NULL) ||
+        (opcode != WS_TRANSPORT_OPCODES_CLOSE && len == 0)) {
+        return ESP_FAIL;
+    }
+
+    const bool infinite = (timeout == portMAX_DELAY);
+    const uint64_t start_ms = _tick_get_ms();
+
+    const uint64_t timeout_ms = infinite
+        ? UINT64_MAX
+        : (uint64_t)timeout * portTICK_PERIOD_MS;
+
+    uint32_t connection_id = 0;
+    bool first_attempt = true;
+
+    int ret = ESP_FAIL;
+
+    // Wait until the socket becomes writable.
+    while (true) {
+        const uint64_t elapsed = _tick_get_ms() - start_ms;
+
+        if (!first_attempt && !infinite && elapsed >= timeout_ms) {
+            ESP_LOGE(TAG, "WS TX readiness timeout");
+            return ESP_FAIL;
+        }
+
+        TickType_t lock_wait = portMAX_DELAY;
+
+        if (!infinite) {
+            const uint64_t remaining =
+                elapsed < timeout_ms ? timeout_ms - elapsed : 0;
+
+            lock_wait = (TickType_t)(
+                remaining / portTICK_PERIOD_MS);
+        }
+
+        client->ready_to_send = true;
+
+        if (xSemaphoreTakeRecursive(client->lock,
+                                    lock_wait) != pdPASS) {
+            client->ready_to_send = false;
+            ESP_LOGE(TAG, "WS TX lock timeout");
+            return ESP_FAIL;
+        }
+
+        client->ready_to_send = false;
+
+        if (!client->run ||
+            !esp_websocket_client_is_connected(client)) {
+            goto unlock_and_return;
+        }
+
+        if (first_attempt) {
+            connection_id = client->connection_id;
+            first_attempt = false;
+        } else if (connection_id != client->connection_id) {
+            ESP_LOGW(TAG, "WS connection changed");
+            goto unlock_and_return;
+        }
+
+        const uint64_t used = _tick_get_ms() - start_ms;
+
+        int poll_ms = WS_TX_POLL_MS;
+
+        if (!infinite) {
+            if (timeout != 0 && used >= timeout_ms) {
+                ESP_LOGW(TAG, "WS TX readiness timeout");
+                goto unlock_and_return;
+            }
+
+            const uint64_t remain =
+                used < timeout_ms ? timeout_ms - used : 0;
+
+            if (remain < WS_TX_POLL_MS) {
+                poll_ms = (int)remain;
+            }
+        }
+
+        const int ready = esp_transport_poll_write(
+            client->transport, poll_ms);
+
+        if (ready > 0) {
+            // Keep the mutex for frame transmission.
+            break;
+        }
+
+        if (ready < 0) {
+            ESP_LOGE(TAG, "WS poll_write failed: %d", ready);
+
+            esp_websocket_client_abort_connection(client);
+            goto unlock_and_return;
+        }
+
+        // Timeout before writing any frame bytes.
+        // Safe to release the mutex and retry.
+        xSemaphoreGiveRecursive(client->lock);
+
+        if (!infinite &&
+            _tick_get_ms() - start_ms >= timeout_ms) {
+            ESP_LOGW(TAG, "WS TX readiness timeout");
+            return ESP_FAIL;
+        }
+
+        // Allow RX and control frames to proceed.
+        vTaskDelay(pdMS_TO_TICKS(WS_TX_YIELD_MS));
+    }
+
+    // Socket ready. Mutex is held.
+    int offset = 0;
+    uint32_t current_opcode = opcode;
+
+    do {
+        int chunk = len - offset;
+
+        if (chunk > client->buffer_size) {
+            chunk = client->buffer_size;
+        } else {
+            current_opcode |= WS_TRANSPORT_OPCODES_FIN;
+        }
+
+        if (chunk > 0) {
+            memcpy(client->tx_buffer, data + offset, chunk);
+        }
+
+        int write_ms = WS_TX_WRITE_MS;
+
+        if (!infinite) {
+            const uint64_t used = _tick_get_ms() - start_ms;
+            const uint64_t remain =
+                used < timeout_ms ? timeout_ms - used : 0;
+
+            if (remain < WS_TX_WRITE_MS) {
+                write_ms = (int)remain;
+            }
+        }
+
+        const int written = esp_transport_ws_send_raw(
+            client->transport,
+            current_opcode,
+            (char *)client->tx_buffer,
+            chunk,
+            write_ms);
+
+        if (written != chunk) {
+            ESP_LOGE(TAG,
+                "WS frame write failed: written=%d, expected=%d",
+                written, chunk);
+
+            // A frame may already be partially transmitted.
+            // Repeating the entire frame is unsafe.
+            esp_websocket_client_abort_connection(client);
+            goto unlock_and_return;
+        }
+
+        offset += written;
+        current_opcode = 0;
+
+    } while (offset < len);
+
+    client->ping_tick_ms = _tick_get_ms();
+    ret = offset;
+
+unlock_and_return:
+    xSemaphoreGiveRecursive(client->lock);
     return ret;
 }
 
