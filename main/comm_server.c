@@ -21,6 +21,7 @@
 #include <freertos/FreeRTOS.h>
 #include <driver/gpio.h>
 #include <lwip/sockets.h>
+#include <esp_timer.h>
 
 #include <stdatomic.h>
 
@@ -134,16 +135,26 @@ wait_skt_tx:
 		}
 
 		int offset = 0;
+		const int64_t deadline = esp_timer_get_time() + 3000;
+
 		while (true) {
 			memcpy(ws_data + offset, tx_buffer.ucElement, tx_buffer.usLen);
 			offset += tx_buffer.usLen;
 
-			// hand made Nagle's algorithm but with lower latency
-			if (offset + sizeof(tx_buffer.ucElement) <= TX_BUF_SIZE
-					&& xQueueReceive(*xTX_Queue, &tx_buffer, pdMS_TO_TICKS((offset > TX_BUF_SIZE/2) ? 0 : 1)) == pdTRUE) {
-				continue;
+			if (offset + sizeof(tx_buffer.ucElement) > TX_BUF_SIZE) {
+				break;
 			}
-			break;
+
+			const int64_t remain = deadline - esp_timer_get_time();
+
+			TickType_t wait = 0;
+			if (remain > 0 && offset < TX_BUF_SIZE / 2) {
+				wait = pdMS_TO_TICKS((remain + 999) / 1000);
+			}
+
+			if (xQueueReceive(*xTX_Queue, &tx_buffer, wait) != pdTRUE) {
+				break;
+			}
 		}
 
 		{
@@ -159,12 +170,26 @@ wait_skt_tx:
 			int to_write = offset;
 			while (to_write > 0)
 			{
+				const int64_t t0 = esp_timer_get_time();
+
 				const int written = send(current_sock, ws_data + (offset - to_write), to_write, 0);
+				const int send_errno = errno;
+
+				const int64_t dt = esp_timer_get_time() - t0;
+				if (dt > 30000) {
+					ESP_LOGW(TAG,
+						"send: %lld ms, len=%d, written=%d, queue=%u",
+						(long long)(dt / 1000),
+						to_write,
+						written,
+						(unsigned)uxQueueMessagesWaiting(*xTX_Queue));
+				}
+
 				if (written < 0)
 				{
-					if (errno == EINTR) {
+					if (send_errno == EINTR) {
 						continue; // Interrupted by a signal, repeating
-					} else if (errno == ENOMEM) {
+					} else if (send_errno == ENOMEM) {
 						ESP_LOGE(TAG, "Error occurred during sending: ENOMEM");
 
 						nomemRetries -= 1;
@@ -172,7 +197,7 @@ wait_skt_tx:
 							vTaskDelay(pdMS_TO_TICKS(3));
 							continue; // retry sending
 						}
-					} else if (errno == EWOULDBLOCK) {
+					} else if (send_errno == EWOULDBLOCK) {
 						ESP_LOGE(TAG, "Error occurred during sending: EWOULDBLOCK");
 
 						timeoutRetries -= 1;
@@ -180,7 +205,7 @@ wait_skt_tx:
 							continue; // retry sending
 						}
 					} else {
-						ESP_LOGE(TAG, "Error occurred during sending: errno %d", errno);
+						ESP_LOGE(TAG, "Error occurred during sending: errno %d", send_errno);
 					}
 
 					xEventGroupSetBits( xSocketEventGroup, PORT_CLOSED_BIT );
@@ -511,7 +536,7 @@ int8_t tcp_server_init(uint32_t port, QueueHandle_t *xTXp_Queue, QueueHandle_t *
 	if(!udp_enable)
 	{
 		xTaskCreate(tcp_rx_task, "tcp_rx_task", 1024*3, NULL, 6, &xrx_handle);
-		xTaskCreate(tcp_tx_task, "tcp_tx_task", 1024*3, NULL, 6, &xtx_handle);
+		xTaskCreate(tcp_tx_task, "tcp_tx_task", 1024*3, NULL, 8, &xtx_handle);
 	}
 	else
 	{
