@@ -629,11 +629,11 @@ static void esp_websocket_client_task(void *pv)
                 client->ping_tick_ms = _tick_get_ms();
                 esp_websocket_client_dispatch_event(client, WEBSOCKET_EVENT_CONNECTED, NULL, 0);
 
-                int sock = esp_transport_get_socket(client->transport);
-                if (sock >= 0) {
-                    int nodelay = 1;
-                    setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
-                }
+                // int sock = esp_transport_get_socket(client->transport);
+                // if (sock >= 0) {
+                //     int nodelay = 1;
+                //     setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+                // }
 
                 break;
             case WEBSOCKET_STATE_CONNECTED:

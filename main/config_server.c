@@ -30,6 +30,7 @@
 #include <mbedtls/sha256.h>
 #include <mbedtls/platform_util.h>
 #include <esp_mac.h>
+#include <esp_timer.h>
 
 #include "esp_log_wican.h"
 #include "ecc256.h"
@@ -1397,8 +1398,8 @@ static httpd_handle_t config_httpd_start()
 
 static void ws_tx_task(void *pvParameters)
 {
-	const static int TCP_BUF_SIZE = 1380; // 1380 байт из-за хедеров (или 1380 для wss:// и 1420 для ws://)
-	char* ws_data = malloc(TCP_BUF_SIZE); // no need to clear since task runs forever
+	const static int TX_BUF_SIZE = 1380; // 1380 байт из-за хедеров (или 1380 для wss:// и 1420 для ws://)
+	char* ws_data = malloc(TX_BUF_SIZE); // no need to clear since task runs forever
 
 	xdev_buffer tx_buffer;
 	httpd_ws_frame_t ws_pkt = {
@@ -1413,21 +1414,31 @@ static void ws_tx_task(void *pvParameters)
 
 		if (wifi_network_is_connected() && ws_authenticated) {
 			int offset = 0;
+			const int64_t deadline = esp_timer_get_time() + 3500;
+
 			while (true) {
 				memcpy(ws_data + offset, tx_buffer.ucElement, tx_buffer.usLen);
 				offset += tx_buffer.usLen;
 
-				if (offset + sizeof(tx_buffer.ucElement) <= TCP_BUF_SIZE
-					&& xQueueReceive(*xTX_Queue, &tx_buffer, pdMS_TO_TICKS(3)) == pdTRUE
-					) {
-					continue;
+				if (offset + sizeof(tx_buffer.ucElement) > TX_BUF_SIZE) {
+					break;
 				}
-				break;
+
+				const int64_t remain = deadline - esp_timer_get_time();
+
+				TickType_t wait = 0;
+				if (remain > 0 && offset < TX_BUF_SIZE / 2) {
+					wait = pdMS_TO_TICKS((remain + 999) / 1000);
+				}
+
+				if (xQueueReceive(*xTX_Queue, &tx_buffer, wait) != pdTRUE) {
+					break;
+				}
 			}
 
-			const int sentBytes = esp_websocket_client_send(ws_client, ws_data, offset, pdMS_TO_TICKS(100));
-			if (sentBytes < 0) {
-				ESP_LOGE(TAG, "esp_websocket_client_send() fails");
+			const int sentBytes = esp_websocket_client_send(ws_client, ws_data, offset, pdMS_TO_TICKS(500));
+			if (sentBytes != offset) {
+				ESP_LOGE(TAG, "WS send failed: sent=%d expected=%d", sentBytes, offset);
 			}
 		}
 		
@@ -1766,7 +1777,7 @@ static void ws_server_task(void *pvParameters)
 
 wait_wifi_station:
 	while (!wifi_network_is_connected()) {
-		vTaskDelay(pdMS_TO_TICKS(1));
+		vTaskDelay(pdMS_TO_TICKS(5));
 	}
 
 	context.ws_addr = calloc(1, WS_ADDRESS_SIZE);
@@ -1879,7 +1890,7 @@ void config_server_start(QueueHandle_t *xTXp_Queue, QueueHandle_t *xRXp_Queue, c
         ESP_LOGW(TAG, "Webserver started");
 
 		if((settings_get_int(CFG_WIC_HSI) & WIC_HSI_WEB) == WIC_HSI_WEB) {
-			xTaskCreate(ws_tx_task, "ws_tx_task", 1024*3, NULL, 5, &ws_tx_task_handle);
+			xTaskCreate(ws_tx_task, "ws_tx_task", 1024*3, NULL, 8, &ws_tx_task_handle);
 			xTaskCreate(ws_server_task, "ws_server_task", 1024*3, NULL, 5, NULL);
 		}
     }
