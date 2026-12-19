@@ -1401,7 +1401,7 @@ static void ws_tx_task(void *pvParameters)
 	const static int TX_BUF_SIZE = 1380; // 1380 байт из-за хедеров (или 1380 для wss:// и 1420 для ws://)
 	char* ws_data = malloc(TX_BUF_SIZE); // no need to clear since task runs forever
 
-	xdev_buffer tx_buffer;
+	xdev_tx_buffer tx_buffer;
 	httpd_ws_frame_t ws_pkt = {
 		.type = HTTPD_WS_TYPE_TEXT,
 	};

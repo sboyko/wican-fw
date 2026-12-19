@@ -171,7 +171,7 @@ bool host_tx_task(const char* str, uint32_t len, QueueHandle_t *q)
         return false;
     }
 
-	xdev_buffer xsend_buffer;
+	xdev_tx_buffer xsend_buffer;
 
 	const int totalLength = (len == 0 ? strlen(str) : len);
 	int offset = 0;
@@ -884,8 +884,8 @@ void app_main(void)
     if ((wic_hsi & (WIC_HSI_WIFI | WIC_HSI_WEB)) != 0) {
 		wifi_network_init();
 
-		xMsg_Tx_Queue = xQueueCreate(48, sizeof( xdev_buffer) ); // TCP TX queue
-		xmsg_ws_tx_queue = xQueueCreate(64, sizeof( xdev_buffer) ); // WS TX queue
+		xMsg_Tx_Queue = xQueueCreate(96, sizeof( xdev_tx_buffer) ); // TCP TX queue
+		xmsg_ws_tx_queue = xQueueCreate(128, sizeof( xdev_tx_buffer) ); // WS TX queue
 		config_server_start(&xmsg_ws_tx_queue, &xMsg_Rx_Queue, uid);
 	}
 
@@ -901,7 +901,7 @@ void app_main(void)
 		fill_adapter_name(ble_uid, sizeof(ble_uid));
 
 		uint32_t pass = settings_get_int(CFG_BLE_PASS);
-		xmsg_ble_tx_queue = xQueueCreate(48, sizeof( xdev_buffer) ); // BLE TX queue
+		xmsg_ble_tx_queue = xQueueCreate(96, sizeof( xdev_tx_buffer) ); // BLE TX queue
 		ble_init(&xmsg_ble_tx_queue, &xMsg_Rx_Queue, pass, ble_uid);
 	}
 
@@ -915,8 +915,8 @@ void app_main(void)
 	project_hardware_rev = WICAN_USB_V100;
 	ESP_LOGI(TAG, "project_hardware_rev: USB");
 
-	xmsg_uart_tx_queue = xQueueCreate(24, sizeof( xdev_buffer) ); // USB / GPS TX queue
-	xmsg_kline_tx_queue = xQueueCreate(8, sizeof( xdev_buffer) ); // K-Line TX queue
+	xmsg_uart_tx_queue = xQueueCreate(48, sizeof( xdev_tx_buffer) ); // USB / GPS TX queue
+	xmsg_kline_tx_queue = xQueueCreate(16, sizeof( xdev_tx_buffer) ); // K-Line TX queue
 	xmsg_kline_rx_queue = xQueueCreate(8, sizeof( xdev_buffer) ); // K-Line RX queue
 	wc_uart_init(&xmsg_uart_tx_queue, &xMsg_Rx_Queue, &xmsg_kline_tx_queue, &xmsg_kline_rx_queue, GPS_POWER_GPIO_NUM);
 	

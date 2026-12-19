@@ -109,6 +109,13 @@ static void close_uart_usb(const uart_port_t uart_num)
 	uart_driver_delete(uart_num);
 }
 
+static void uart_send_wait(int size)
+{
+	xdev_tx_buffer tx_buffer;
+	tx_buffer.usLen = snprintf((char*)tx_buffer.ucElement, sizeof(tx_buffer.ucElement), "WAIT_%d\r", size);
+	xQueueSend(*xuart_tx_queue, &tx_buffer, pdMS_TO_TICKS(1));
+}
+
 static void uart_rx_task(void *arg)
 {
 	static xdev_buffer io_buffer;
@@ -146,8 +153,7 @@ static void uart_rx_task(void *arg)
 							xQueueSend(gps_rx_queue, &io_buffer, pdMS_TO_TICKS(10));
 						} else {
 							while (xQueueSend(*xuart_rx_queue, &io_buffer, pdMS_TO_TICKS(10)) != pdTRUE) {
-								io_buffer.usLen = snprintf((char*)io_buffer.ucElement, sizeof(io_buffer.ucElement), "WAIT_%d\r", WICAN_RX_QUEUE_SIZE);
-								xQueueSend(*xuart_tx_queue, &io_buffer, pdMS_TO_TICKS(1));
+								uart_send_wait(WICAN_RX_QUEUE_SIZE);
 							}
 							received_bytes += io_buffer.usLen;
 						}
@@ -158,8 +164,7 @@ static void uart_rx_task(void *arg)
 
 						const int size = elm327_rx_queue_size(xuart_rx_queue);
 						if (size >= 0) {
-							io_buffer.usLen = snprintf((char*)io_buffer.ucElement, sizeof(io_buffer.ucElement), "WAIT_%d\r", size);
-							xQueueSend(*xuart_tx_queue, &io_buffer, pdMS_TO_TICKS(1));
+							uart_send_wait(size);
 							uart_wait_mode = (size > 0);
 						} else if (size == -2) {
 							uart_wait_mode = false;
@@ -178,8 +183,7 @@ static void uart_rx_task(void *arg)
 		if (uart_wait_mode) {
 			const int size = elm327_rx_queue_size(xuart_rx_queue);
 			if (size >= 0) {
-				io_buffer.usLen = snprintf((char*)io_buffer.ucElement, sizeof(io_buffer.ucElement), "WAIT_%d\r", size);
-				xQueueSend(*xuart_tx_queue, &io_buffer, pdMS_TO_TICKS(1));
+				uart_send_wait(size);
 				uart_wait_mode = (size > 0);
 			} else if (size == -2) {
 				uart_wait_mode = false;
@@ -192,7 +196,7 @@ static void uart_tx_task(void *arg)
 {
 	#define RX_BUFFER_SIZE (128*3)
 	static uint8_t ws_data[RX_BUFFER_SIZE];
-	static xdev_buffer io_buffer;
+	static xdev_tx_buffer io_buffer;
 
 	static const uart_port_t uart_num = UART_NUM_0;
 
@@ -259,14 +263,15 @@ static void kline_task(void *arg)
 			continue;
 		}
 
-		if (xQueueReceive(*kline_tx_queue, &io_buffer, pdMS_TO_TICKS(wait_mode ? 0 : 1)) == pdTRUE) {
+		xdev_tx_buffer tx_buffer;
+		if (xQueueReceive(*kline_tx_queue, &tx_buffer, pdMS_TO_TICKS(wait_mode ? 0 : 1)) == pdTRUE) {
 			int offset = 0;
 			while (true) {
-				memcpy(ws_data + offset, io_buffer.ucElement, io_buffer.usLen);
-				offset += io_buffer.usLen;
+				memcpy(ws_data + offset, tx_buffer.ucElement, tx_buffer.usLen);
+				offset += tx_buffer.usLen;
 
-				if (offset + sizeof(io_buffer.ucElement) <= KLINE_RX_BUFFER_SIZE
-					&& xQueueReceive(*kline_tx_queue, &io_buffer, pdMS_TO_TICKS(0)) == pdTRUE
+				if (offset + sizeof(tx_buffer.ucElement) <= KLINE_RX_BUFFER_SIZE
+					&& xQueueReceive(*kline_tx_queue, &tx_buffer, pdMS_TO_TICKS(0)) == pdTRUE
 					) {
 					continue;
 				}

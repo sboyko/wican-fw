@@ -92,8 +92,7 @@ bool gps_serial_send_buffer(const char* str, const uint16_t length)
 		return false;
 	}
 
-	xdev_buffer tx_buffer;
-	tx_buffer.dev_channel = DEV_UART;
+	xdev_tx_buffer tx_buffer;
 
 	const int totalLength = (length == 0 ? strlen(str) : length);
 	int offset = 0;

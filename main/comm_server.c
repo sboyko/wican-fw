@@ -118,7 +118,7 @@ static void tcp_tx_task(void *pvParameters)
 		return;
 	}
 
-	xdev_buffer tx_buffer;
+	xdev_tx_buffer tx_buffer;
 
 wait_skt_tx:
 	xEventGroupWaitBits(
@@ -266,7 +266,7 @@ wait_skt_rx:
 
 static void udp_server_tx_task(void *pvParameters)
 {
-	xdev_buffer tx_buffer;
+	xdev_tx_buffer tx_buffer;
 	struct sockaddr_in Recv_addr;
 
 	Recv_addr.sin_family       = AF_INET;

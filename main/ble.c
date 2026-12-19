@@ -1010,7 +1010,7 @@ static void ble_disconnect()
 // One retained queue item and one pending notification. Only the TX task
 // owns this state. Retrying a rejected submission must reuse identical bytes.
 typedef struct {
-    xdev_buffer item;
+    xdev_tx_buffer item;
     size_t pos;
     uint16_t len;
     uint8_t bytes[BLE_TX_CHUNK_LIMIT];

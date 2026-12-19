@@ -40,6 +40,13 @@ typedef struct __xdev_buffer
 	dev_channel_t dev_channel;
 } xdev_buffer;
 
+typedef struct
+{
+	uint8_t usLen;
+	uint8_t ucElement[32];
+} xdev_tx_buffer;
+
+_Static_assert(sizeof(xdev_tx_buffer) == 33, "Unexpected TX queue item size");
 
 // Updates status of recent send() task (both CAN and K-Line).
 // Called from elm327 commands processor.
