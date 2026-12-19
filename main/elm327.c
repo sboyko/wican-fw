@@ -124,9 +124,9 @@ static void elm327_set_default_config(bool reset_protocol)
 	if (reset_protocol)
 	{
 		//elm327_config.protocol = '6';
-		elm327_config.bitrate_index = CAN_250K;
+		elm327_config.bitrate_index = CAN_100K;
 		elm327_config.extd = 0;
-		elm327_config.terminal_resistor = 1;
+		elm327_config.terminal_resistor = 0;
 	}
 
 	elm327_config.req_timeout = 0x32; //50 ms
@@ -710,6 +710,15 @@ static char* elm327_set_protocol(const char* command_str)
 		ESP_LOGI(TAG, "baud: %d, extd: %d, terminalR: %d", bitrate, extd, terminalR);
 	}
 
+	if (can_is_enabled()
+			&& elm327_config.bitrate_index == bitrate_to_index(bitrate)
+			&& elm327_config.extd == extd
+			&& elm327_config.terminal_resistor == terminalR) {
+
+		ESP_LOGW(TAG, "CAN already OK..");
+		return (char*)ok_str;
+	}
+
 	elm327_config.bitrate_index = bitrate_to_index(bitrate);
 	elm327_config.extd = extd;
 	elm327_config.terminal_resistor = terminalR;
@@ -1029,6 +1038,8 @@ static void elm327_request_wait_answer(uint8_t req_expected_rsp, twai_message_t 
 {
 	TickType_t totalMs = (elm327_config.req_timeout*4.096) / portTICK_PERIOD_MS;
 	const int64_t txtime = esp_timer_get_time();
+	const int response_reset_divider = (settings_get_int(CFG_WIC_HSI) & WIC_HSI_WEB) == WIC_HSI_WEB ? 5 : 10;
+
 	bool rsp_found = false;
 	uint8_t number_of_rsp = 0;
 
@@ -1202,7 +1213,7 @@ static void elm327_request_wait_answer(uint8_t req_expected_rsp, twai_message_t 
 				elm327_response(rsp, 0, queue);
 
 				break;
-			} else if (elm327_config.uds_rps_skip_size == 0 && elapsedMs >= totalMs / 10 && fnHasNewData()) {
+			} else if (elm327_config.uds_rps_skip_size == 0 && elapsedMs >= totalMs / response_reset_divider && fnHasNewData()) {
 				ESP_LOGW(TAG, "response reset by incoming data = %lu ms", elapsedMs);
 				break;
 			}
@@ -1237,6 +1248,7 @@ static void elm327_kline_send(const char *cmd, const size_t cmd_len, QueueHandle
 
 	TickType_t totalMs = (elm327_config.req_timeout*4.096) / portTICK_PERIOD_MS;
 	const int64_t txtime = esp_timer_get_time();
+	const int response_reset_divider = (settings_get_int(CFG_WIC_HSI) & WIC_HSI_WEB) == WIC_HSI_WEB ? 5 : 10;
 
 	xdev_buffer xsend_buffer;
 	int echo_length = (elm327_config.kline_monoline == 1 ? kwp_bytes_count : 0);
@@ -1349,7 +1361,7 @@ static void elm327_kline_send(const char *cmd, const size_t cmd_len, QueueHandle
 				elm327_response(rsp, 0, q);
 
 				break;
-			} else if (elm327_config.uds_rps_skip_size == 0 && elapsedMs >= totalMs / 10 && fnHasNewData()) {
+			} else if (elm327_config.uds_rps_skip_size == 0 && elapsedMs >= totalMs / response_reset_divider && fnHasNewData()) {
 				ESP_LOGW(TAG, "response reset by incoming data = %lu ms", elapsedMs);
 				break;
 			}

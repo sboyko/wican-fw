@@ -99,7 +99,7 @@ void can_enable(void)
 		return;
 	}
 
-	ESP_LOGW(TAG, "can_enabling..");
+	ESP_LOGW(TAG, "CAN enabling..");
 
 	gpio_set_level(CAN_STDBY_GPIO_NUM, 0);
 	twai_timing_config_t *t_config;
@@ -135,7 +135,7 @@ void can_disable(void)
 		return;
 	}
 
-	ESP_LOGW(TAG, "can_disabling..");
+	ESP_LOGW(TAG, "CAN disabling..");
 
 	can_cfg.bus_state = OFF_BUS;
 	can_block();
