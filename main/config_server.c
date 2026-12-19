@@ -1414,7 +1414,7 @@ static void ws_tx_task(void *pvParameters)
 
 		if (wifi_network_is_connected() && ws_authenticated) {
 			int offset = 0;
-			const int64_t deadline = esp_timer_get_time() + 3500;
+			const int64_t deadline = esp_timer_get_time() + 4500;
 
 			while (true) {
 				memcpy(ws_data + offset, tx_buffer.ucElement, tx_buffer.usLen);
@@ -1685,7 +1685,7 @@ static void websocket_event_handler(void *handler_args, esp_event_base_t base, i
     esp_websocket_event_data_t *data = (esp_websocket_event_data_t *)event_data;
     switch (event_id) {
     case WEBSOCKET_EVENT_CONNECTED:
-        ESP_LOGI(TAG, "WEBSOCKET_EVENT_CONNECTED");
+        ESP_LOGW(TAG, "WEBSOCKET_EVENT_CONNECTED");
         ws_authenticated = false;
         ws_connected = true;
         break;
@@ -2058,15 +2058,15 @@ int8_t config_server_mqtt_en_config(void)
 	{
 		return 0;
 	}
-	if(strcmp(device_config.mqtt_en, "enable") == 0)
-	{
-		return 1;
-	}
-	else if(strcmp(device_config.mqtt_en, "disable") == 0)
-	{
-		return 0;
-	}
-	return -1;
+	// if(strcmp(device_config.mqtt_en, "enable") == 0)
+	// {
+	// 	return 1;
+	// }
+	// else if(strcmp(device_config.mqtt_en, "disable") == 0)
+	// {
+	// 	return 0;
+	// }
+	return 0;
 }
 int8_t config_server_mqtt_elm327_log(void)
 {

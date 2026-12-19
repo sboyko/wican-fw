@@ -93,13 +93,11 @@ static void wifi_network_event_handler(void* arg, esp_event_base_t event_base,
     }
 }
 
-void wifi_network_deinit()
+void wifi_network_stop()
 {
 	xEventGroupClearBits(s_wifi_event_group, WIFI_CONNECTED_BIT);
 
 	if (xEventGroupGetBits(s_wifi_event_group) & WIFI_INIT_BIT) {
-		ESP_LOGW(TAG, "WiFi deinit");
-
 		// Disconnect STA
 		if ((settings_get_int(CFG_WIC_HSI) & WIC_HSI_WEB) == WIC_HSI_WEB) {
 			esp_err_t ret = esp_wifi_disconnect();
@@ -113,6 +111,8 @@ void wifi_network_deinit()
 		if (ret != ESP_OK) {
 			ESP_LOGE(TAG, "esp_wifi_stop failed: %s", esp_err_to_name(ret));
 		}
+
+		ESP_LOGW(TAG, "WiFi stopped");
 	}
 	xEventGroupClearBits(s_wifi_event_group, WIFI_INIT_BIT);
 
@@ -139,7 +139,7 @@ void wifi_network_deinit()
 	}
 }
 
-void wifi_network_restart()
+void wifi_network_start()
 {
 	if (xEventGroupGetBits(s_wifi_event_group) & WIFI_INIT_BIT) {
 		return;
@@ -174,7 +174,7 @@ void wifi_network_restart()
 	if (ret != ESP_OK) {
 		ESP_LOGE(TAG, "esp_wifi_start failed: %s", esp_err_to_name(ret));
 	} else {
-	    ESP_LOGW(TAG, "WiFi restarted");
+	    ESP_LOGW(TAG, "WiFi started");
 
 		xEventGroupSetBits(s_wifi_event_group, WIFI_INIT_BIT | WIFI_DISCONNECTED_BIT | WIFI_CONNECT_IDLE_BIT);
 	}
@@ -361,7 +361,7 @@ void wifi_network_init()
 
 	ESP_LOGW(TAG, "WiFi initialized");
 
-	wifi_network_restart();
+	wifi_network_start();
 
 	ret = esp_wifi_set_ps((wic_hsi & WIC_HSI_BLE) == WIC_HSI_BLE ? WIFI_PS_MIN_MODEM : WIFI_PS_NONE);
 	if (ret != ESP_OK) {

@@ -23,5 +23,5 @@
 void wifi_network_init(); // once from 'main()'
 bool wifi_network_is_connected();
 
-void wifi_network_deinit();  // periodically from 'ping_pong_task'
-void wifi_network_restart(); // periodically from 'ping_pong_task'
+void wifi_network_stop();  // periodically from 'ping_pong_task'
+void wifi_network_start(); // periodically from 'ping_pong_task'

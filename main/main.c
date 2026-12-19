@@ -356,7 +356,7 @@ static void host_rx_task(void *pvParameters)
 		else if(protocol == SAVVYCAN)
 		{
 			twai_message_t tx_msg;
-			gvret_parse(msg_ptr, temp_len, &tx_msg, &xMsg_Tx_Queue);
+			gvret_parse(msg_ptr, temp_len, &tx_msg, queue);
 		}
 	}
 }
@@ -601,7 +601,9 @@ static void ping_pong_task(void *pvParameters)
 				case DEV_UART: {
 					if ((wic_hsi & (WIC_HSI_WIFI | WIC_HSI_WEB)) != 0) {
 						config_server_stop();
-						wifi_network_deinit();
+						if ((wic_hsi & WIC_HSI_WEB) != WIC_HSI_WEB) { // want to see actual WEB status when connecting to USB
+							wifi_network_stop();
+						}
 					}
 
 					if ((wic_hsi & WIC_HSI_BLE) == WIC_HSI_BLE) {
@@ -614,11 +616,7 @@ static void ping_pong_task(void *pvParameters)
 				case DEV_BLE: {
 					if ((wic_hsi & (WIC_HSI_WIFI | WIC_HSI_WEB)) != 0) {
 						config_server_stop();
-						wifi_network_deinit();
-					}
-
-					if ((wic_hsi & WIC_HSI_USB) == WIC_HSI_USB) {
-						// UART0 deinit
+						wifi_network_stop();
 					}
 
 					break;
@@ -628,10 +626,6 @@ static void ping_pong_task(void *pvParameters)
 				case DEV_WIFI_WS: {
 					if ((wic_hsi & WIC_HSI_BLE) == WIC_HSI_BLE) {
 						ble_disable();
-					}
-
-					if ((wic_hsi & WIC_HSI_USB) == WIC_HSI_USB) {
-						// UART0 deinit
 					}
 
 					esp_err_t ret = esp_wifi_set_ps(WIFI_PS_NONE);
@@ -647,7 +641,7 @@ static void ping_pong_task(void *pvParameters)
 				case DEV_NONE:
 				default: {
 					if ((wic_hsi & (WIC_HSI_WIFI | WIC_HSI_WEB)) != 0) {
-						wifi_network_restart();
+						wifi_network_start();
 						config_server_restart();
 					}
 
@@ -796,8 +790,6 @@ void app_main(void)
 	gpio_set_level(PRGEN_GPIO_NUM, 1); // PRGEN 'off'
 
 	xMsg_Rx_Queue = xQueueCreate(WICAN_RX_QUEUE_SIZE, sizeof( xdev_buffer) ); // common RX queue
-	xMsg_Tx_Queue = xQueueCreate(48, sizeof( xdev_buffer) ); // TCP TX queue
-	xmsg_ws_tx_queue = xQueueCreate(48, sizeof( xdev_buffer) ); // WS TX queue
 
 	const esp_partition_t *running = esp_ota_get_running_partition();
 	esp_ota_img_states_t ota_state;
@@ -822,36 +814,9 @@ void app_main(void)
 			derived_mac_addr[0], derived_mac_addr[1], derived_mac_addr[2],
 			derived_mac_addr[3], derived_mac_addr[4], derived_mac_addr[5]);
 	
-	config_server_start(&xmsg_ws_tx_queue, &xMsg_Rx_Queue, uid);
-	slcan_init(&host_tx_task);
+	//slcan_init(&host_tx_task);
 
-	/*
-	int8_t can_datarate = config_server_get_can_rate();
-	(can_datarate != -1) ? can_init(can_datarate):can_init(CAN_500K);
 
-	if(can_datarate != -1)
-	{
-		can_set_bitrate(can_datarate);
-	}
-	else
-	{
-		ESP_LOGE(TAG, "error going to default CAN_500K");
-		can_set_bitrate(CAN_500K);
-	}
-
-	if(config_server_get_can_mode() == CAN_NORMAL)
-	{
-		can_set_silent(0);
-	}
-	else
-	{
-		can_set_silent(1);
-	}
-
-	static twai_filter_config_t allPassFilter = TWAI_FILTER_CONFIG_ACCEPT_ALL();
-	can_set_filter(allPassFilter.acceptance_code);
-	can_set_mask(allPassFilter.acceptance_mask);
-	*/
 	can_init(CAN_100K); // one-time initialization, actual CAN bitrate will be set further
 
 	//protocol = config_server_protocol();
@@ -918,7 +883,11 @@ void app_main(void)
 
     if ((wic_hsi & (WIC_HSI_WIFI | WIC_HSI_WEB)) != 0) {
 		wifi_network_init();
-    }
+
+		xMsg_Tx_Queue = xQueueCreate(48, sizeof( xdev_buffer) ); // TCP TX queue
+		xmsg_ws_tx_queue = xQueueCreate(64, sizeof( xdev_buffer) ); // WS TX queue
+		config_server_start(&xmsg_ws_tx_queue, &xMsg_Rx_Queue, uid);
+	}
 
 	if((wic_hsi & WIC_HSI_WIFI) == WIC_HSI_WIFI)
 	{
@@ -938,36 +907,20 @@ void app_main(void)
 
 
 	esp_app_desc_t running_app_info;
-	if (esp_ota_get_partition_description(running, &running_app_info) == ESP_OK)
-	{
+	if (esp_ota_get_partition_description(running, &running_app_info) == ESP_OK) {
 		ESP_LOGI(TAG, "Running firmware version: %s", ensurePrintable(running_app_info.version, sizeof(running_app_info.version)));
 		ESP_LOGI(TAG, "Project Name: %s", ensurePrintable(running_app_info.project_name, sizeof(running_app_info.project_name)));
-
-		if(strstr(running_app_info.project_name, "usb") != 0)
-		{
-			project_hardware_rev = WICAN_USB_V100;
-			ESP_LOGI(TAG, "project_hardware_rev: USB");
-
-			xmsg_uart_tx_queue = xQueueCreate(24, sizeof( xdev_buffer) ); // USB / GPS TX queue
-			xmsg_kline_tx_queue = xQueueCreate(8, sizeof( xdev_buffer) ); // K-Line TX queue
-			xmsg_kline_rx_queue = xQueueCreate(8, sizeof( xdev_buffer) ); // K-Line RX queue
-	   		wc_uart_init(&xmsg_uart_tx_queue, &xMsg_Rx_Queue, &xmsg_kline_tx_queue, &xmsg_kline_rx_queue, GPS_POWER_GPIO_NUM);
-			
-			elm327_kline_init(&xmsg_kline_tx_queue, &xmsg_kline_rx_queue);
-		}
-		else
-		{
-			ESP_LOGI(TAG, "project_hardware_rev: OBD");
-			if(strstr(running_app_info.project_name, "hv210") != 0)
-			{
-				project_hardware_rev = WICAN_V210;
-			}
-			else
-			{
-				project_hardware_rev = WICAN_V300;
-			}
-		}
 	}
+
+	project_hardware_rev = WICAN_USB_V100;
+	ESP_LOGI(TAG, "project_hardware_rev: USB");
+
+	xmsg_uart_tx_queue = xQueueCreate(24, sizeof( xdev_buffer) ); // USB / GPS TX queue
+	xmsg_kline_tx_queue = xQueueCreate(8, sizeof( xdev_buffer) ); // K-Line TX queue
+	xmsg_kline_rx_queue = xQueueCreate(8, sizeof( xdev_buffer) ); // K-Line RX queue
+	wc_uart_init(&xmsg_uart_tx_queue, &xMsg_Rx_Queue, &xmsg_kline_tx_queue, &xmsg_kline_rx_queue, GPS_POWER_GPIO_NUM);
+	
+	elm327_kline_init(&xmsg_kline_tx_queue, &xmsg_kline_rx_queue);
 
 	eventTx_Queue = xQueueCreate(1, sizeof(dev_channel_t));
 
