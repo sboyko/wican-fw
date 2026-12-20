@@ -111,7 +111,7 @@ static void close_uart_usb(const uart_port_t uart_num)
 
 static void uart_send_wait(int size)
 {
-	xdev_tx_buffer tx_buffer;
+	static xdev_tx_buffer tx_buffer;
 	tx_buffer.usLen = snprintf((char*)tx_buffer.ucElement, sizeof(tx_buffer.ucElement), "WAIT_%d\r", size);
 	xQueueSend(*xuart_tx_queue, &tx_buffer, pdMS_TO_TICKS(1));
 }

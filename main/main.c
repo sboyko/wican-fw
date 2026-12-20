@@ -915,7 +915,7 @@ void app_main(void)
 	project_hardware_rev = WICAN_USB_V100;
 	ESP_LOGI(TAG, "project_hardware_rev: USB");
 
-	xmsg_uart_tx_queue = xQueueCreate(48, sizeof( xdev_tx_buffer) ); // USB / GPS TX queue
+	xmsg_uart_tx_queue = xQueueCreate(72, sizeof( xdev_tx_buffer) ); // USB / GPS TX queue
 	xmsg_kline_tx_queue = xQueueCreate(16, sizeof( xdev_tx_buffer) ); // K-Line TX queue
 	xmsg_kline_rx_queue = xQueueCreate(8, sizeof( xdev_buffer) ); // K-Line RX queue
 	wc_uart_init(&xmsg_uart_tx_queue, &xMsg_Rx_Queue, &xmsg_kline_tx_queue, &xmsg_kline_rx_queue, GPS_POWER_GPIO_NUM);

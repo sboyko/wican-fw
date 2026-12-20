@@ -57,12 +57,15 @@ static uint8_t datarate = CAN_500K;
 //static uint32_t filter = 0;
 static can_cfg_t can_cfg;
 
-#define TWAI_GENERAL_CONFIG_DEFAULT_V2xx(controller_num, tx_io_num, rx_io_num, op_mode) {.controller_id = controller_num,             \
-	.mode = op_mode, .tx_io = tx_io_num, .rx_io = rx_io_num,        \
-	.clkout_io = TWAI_IO_UNUSED, .bus_off_io = TWAI_IO_UNUSED,      \
-	.tx_queue_len = TX_QUEUE_LENGTH, .rx_queue_len = RX_QUEUE_LENGTH,                          \
-	.alerts_enabled = TWAI_ALERT_TX_SUCCESS | TWAI_ALERT_BUS_OFF,  .clkout_divider = 0,        \
-	.intr_flags = ESP_INTR_FLAG_LEVEL1}
+#define TWAI_GENERAL_CONFIG_DEFAULT_V2xx(controller_num, tx_io_num, rx_io_num, op_mode) { \
+	.controller_id = controller_num, \
+	.mode = op_mode, .tx_io = tx_io_num, .rx_io = rx_io_num, \
+	.clkout_io = TWAI_IO_UNUSED, .bus_off_io = TWAI_IO_UNUSED, \
+	.tx_queue_len = TX_QUEUE_LENGTH, .rx_queue_len = RX_QUEUE_LENGTH, \
+	.alerts_enabled = TWAI_ALERT_TX_SUCCESS | TWAI_ALERT_BUS_OFF, \
+	.clkout_divider = 0, \
+	.intr_flags = ESP_INTR_FLAG_LEVEL1 | ESP_INTR_FLAG_IRAM \
+}
 
 static const twai_general_config_t g_config_normal = TWAI_GENERAL_CONFIG_DEFAULT_V2xx(0, CAN_TX_GPIO_NUM, CAN_RX_GPIO_NUM, TWAI_MODE_NORMAL);
 static const twai_general_config_t g_config_silent = TWAI_GENERAL_CONFIG_DEFAULT_V2xx(0, CAN_TX_GPIO_NUM, CAN_RX_GPIO_NUM, TWAI_MODE_LISTEN_ONLY);
