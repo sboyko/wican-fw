@@ -1490,7 +1490,7 @@ static void elm327_comm_send(const char *cmd, const size_t cmd_len, QueueHandle_
 			recvCount += xsend_buffer.usLen;
 
 			for (int i = 0; i < xsend_buffer.usLen; ++i) {
-				if (offset + 3 > sizeof(rsp)) {
+				if (offset + 4 > sizeof(rsp)) {
 					elm327_response(rsp, 0, q);
 					offset = 0;
 				}
@@ -1510,7 +1510,7 @@ static void elm327_comm_send(const char *cmd, const size_t cmd_len, QueueHandle_
 			notify_recv_status();
 
 			for (int i = 0; i < xsend_buffer.usLen; ++i) {
-				if (offset + 3 > sizeof(rsp)) {
+				if (offset + 4 > sizeof(rsp)) {
 					elm327_response(rsp, 0, q);
 					offset = 0;
 				}

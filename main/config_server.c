@@ -1514,6 +1514,10 @@ static char* base64urlEncoding(const void* data, const size_t dataLengh)
 	}
 
 	char* outputData = (char*)malloc(sizeof(unsigned char) * (destLength + 1));
+	if (outputData == NULL) {
+		ESP_LOGE(TAG, "malloc(%d bytes) fails", destLength + 1);
+		return NULL;
+	}
 	outputData[destLength] = 0; // so that it can be interpreted like null-terminated string
 
 	if (mbedtls_base64_encode((unsigned char*)outputData, destLength, &destLength, (const unsigned char*)data, dataLengh) != 0) {
@@ -1599,6 +1603,11 @@ static bool ws_server_authenticate(esp_websocket_client_handle_t client, const c
 	fill_adapter_name((char*)digest, sizeof(digest));
 	
 	char* authBuff = malloc(JWT_SERILIZED_MAX_SIZE);
+	if (authBuff == NULL) {
+		ESP_LOGE(TAG, "malloc(%d bytes) fails", JWT_SERILIZED_MAX_SIZE);
+		free(nonceEnc);
+		return false;
+	}
 
 	int realSize = snprintf(authBuff, JWT_SERILIZED_MAX_SIZE, jwtPayload,
 			signature, uid, (int64_t)seconds, digest, nonceEnc, REMOTE_TYPE_CLIENT, timestamp);
@@ -1640,12 +1649,15 @@ static bool ws_server_authenticate(esp_websocket_client_handle_t client, const c
 		unsigned char random[EOL__NUM_ECC_DIGITS];
 		esp_fill_random(random, sizeof(random));
 
-		uint8_t* pkey = malloc(LEN_WS_PRK);
-		settings_get_blob(CFG_WS_PRK, pkey);
+		uint8_t pkey[LEN_WS_PRK];
+		if (settings_get_blob(CFG_WS_PRK, pkey) != ESP_OK) {
+			ESP_LOGE(TAG, "settings_get_blob(CFG_WS_PRK) fails");
+			free(authBuff);
+			return false;
+		}
 
 		const int result = ecdsa_sign(signature, signature + EOL__NUM_ECC_DIGITS, pkey, random, digest);
 		mbedtls_platform_zeroize(pkey, LEN_WS_PRK);
-		free(pkey);
 
 		if (result != 1) {
 			ESP_LOGE(TAG, "ecdsa_sign() fails, repeat");
@@ -1671,6 +1683,8 @@ static bool ws_server_authenticate(esp_websocket_client_handle_t client, const c
 
 	if (esp_websocket_client_send(client, authBuff, strlen(authBuff), pdMS_TO_TICKS(CONFIG_ESP_TASK_WDT_TIMEOUT_S * 1000)) != strlen(authBuff)) {
 		ESP_LOGE(TAG, "esp_websocket_client_send() fails");
+		free(authBuff);
+		return false;
 	}
 
 	free(authBuff);
