@@ -72,6 +72,10 @@ wait_skt_rx:
 		}
 
 		const int len = recv(current_sock, ws_data, RX_BUF_SIZE, 0);
+		rx_buffer.rx_epoch = host_rx_epoch(DEV_WIFI);
+		if (current_session != atomic_load(&tcp_session_id)) {
+			goto wait_skt_rx;
+		}
         {
         	//check if sock still connected?
 			if (len < 0) {
@@ -254,6 +258,7 @@ wait_skt_rx:
 			else
 			{
 				rx_buffer.dev_channel = DEV_WIFI;
+				rx_buffer.rx_epoch = host_rx_epoch(DEV_WIFI);
 				//rx_buffer.ucElement[rx_buffer.usLen] = 0; // Null-terminate whatever is received and treat it like a string
 //				ESP_LOGI(TAG, "Received %d bytes: %s", rx_buffer.usLen, rx_buffer.ucElement);
 		        //TODO: what happens if blocked for ever?

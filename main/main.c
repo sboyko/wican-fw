@@ -209,9 +209,36 @@ static QueueHandle_t* getHostTxQueue()
 	return atomic_load(&host_txQueue);
 }
 
+// Low bit marks a gap in the stream. A reconnect starts at a clean boundary.
+static atomic_uint rx_epochs[DEV_UART + 1];
+static dev_channel_t parser_channel = DEV_NONE; // host_rx_task only
+static uint16_t parser_epoch;
+
+uint16_t host_rx_epoch(dev_channel_t channel)
+{
+	return (uint16_t)atomic_load(&rx_epochs[channel]);
+}
+
+static void invalidate_rx(dev_channel_t channel, bool lost)
+{
+	unsigned old = atomic_load(&rx_epochs[channel]);
+	while (!atomic_compare_exchange_weak(&rx_epochs[channel], &old,
+			((old + 2U) & ~1U) | (unsigned)lost)) {}
+}
+
+void host_rx_lost(dev_channel_t channel)
+{
+	invalidate_rx(channel, true);
+}
+
+bool host_rx_current(void)
+{
+	return parser_channel != DEV_NONE && parser_epoch == host_rx_epoch(parser_channel);
+}
+
 static int hostHasNewData()
 {
-	return uxQueueMessagesWaiting(xMsg_Rx_Queue)
+	return !host_rx_current() || uxQueueMessagesWaiting(xMsg_Rx_Queue)
 		|| getHostTxQueue() == NULL; // terminates waiting in case no connection to host
 }
 
@@ -265,7 +292,7 @@ static bool setHostTxQueue(QueueHandle_t* const queue)
 
 static void host_rx_task(void *pvParameters)
 {
-	xdev_buffer rx_buffer;
+	xdev_buffer rx_buffer = {0};
 	host_rx_last_time = esp_timer_get_time();
 
 	while(true)
@@ -281,8 +308,8 @@ static void host_rx_task(void *pvParameters)
 		 */
 		if (xQueueReceive(xMsg_Rx_Queue, &rx_buffer, pdMS_TO_TICKS(perm_delay > 0 ? perm_delay : 15)) != pdTRUE) {
 			if (!hasHostTxConnection()) { // no 'ping' for over 3s*2 (looks like AKM was terminated)
-				if (getHostTxQueue()) {
-					setHostTxQueue(NULL);
+				if (getHostTxQueue() && parser_channel != DEV_NONE) {
+					notify_connection_closed(parser_channel);
 					gpio_set_level(PRGEN_GPIO_NUM, 1); // PRGEN 'off'
 					aes_gcm_cleanup();
 					// esp_restart();
@@ -292,7 +319,9 @@ static void host_rx_task(void *pvParameters)
 			}
 
 			bool hasCommand = false;
-			if (getHostTxQueue()) {
+			if (getHostTxQueue() && host_rx_current() && !elm327_parser_busy()) {
+				rx_buffer.dev_channel = parser_channel;
+				rx_buffer.rx_epoch = parser_epoch;
 				if (perm_delay > 0) {
 					hasCommand = elm327_process_perm_cmd(&rx_buffer);
 				} else if (esp_timer_get_time() - host_rx_last_time > 2000*1000) {
@@ -306,6 +335,10 @@ static void host_rx_task(void *pvParameters)
 				continue;
 			}
 		} else {
+			if (rx_buffer.dev_channel > DEV_UART ||
+					rx_buffer.rx_epoch != host_rx_epoch(rx_buffer.dev_channel)) {
+				continue;
+			}
 			host_rx_last_time = esp_timer_get_time();
 		}
 
@@ -326,6 +359,16 @@ static void host_rx_task(void *pvParameters)
 		}
 
 		if (!setHostTxQueue(queue)) {
+			continue;
+		}
+		if (parser_channel != rx_buffer.dev_channel || parser_epoch != rx_buffer.rx_epoch) {
+			parser_channel = rx_buffer.dev_channel;
+			parser_epoch = rx_buffer.rx_epoch;
+			elm327_reset_parser((parser_epoch & 1U) != 0);
+		}
+		if (!host_rx_current()) {
+			// A loss marker must survive until the next real input.
+			setHostTxQueue(NULL);
 			continue;
 		}
 
@@ -407,8 +450,7 @@ static void can_rx_task(void *pvParameters)
 			} else { // no activity on WiCAN
 				if (can_disable_request_time == 0) {
 					can_disable_request_time = esp_timer_get_time();
-				} else if (esp_timer_get_time() - can_disable_request_time > 6000*1000) { // doubled PING time before actual CAN disabling
-					can_disable();
+				} else if (esp_timer_get_time() - can_disable_request_time > 6000*1000 && can_disable()) { // doubled PING time before actual CAN disabling
 					gpio_set_level(CAN_TRES_GPIO_NUM, 1); // CAN TR 'off'
 				}
 			}
@@ -653,6 +695,9 @@ static void ping_pong_task(void *pvParameters)
 						// UART0 reinit
 					}
 
+					if (!(wic_hsi & (WIC_HSI_WIFI | WIC_HSI_WEB))) {
+						break;
+					}
 					esp_err_t ret = esp_wifi_set_ps((wic_hsi & WIC_HSI_BLE) == WIC_HSI_BLE ? WIFI_PS_MIN_MODEM : WIFI_PS_NONE);
 					if (ret != ESP_OK) {
 						ESP_LOGE(TAG, "esp_wifi_set_ps failed: %s", esp_err_to_name(ret));
@@ -682,6 +727,17 @@ void notify_recv_status()
 // API (declared in types.h)
 void notify_connection_closed(const dev_channel_t channel)
 {
+	if ((unsigned)channel > DEV_UART) {
+		return;
+	}
+	invalidate_rx(channel, false);
+	QueueHandle_t *owner = getHostTxQueue();
+	if (!owner || (channel == DEV_WIFI && owner != &xMsg_Tx_Queue) ||
+			(channel == DEV_WIFI_WS && owner != &xmsg_ws_tx_queue) ||
+			(channel == DEV_BLE && owner != &xmsg_ble_tx_queue) ||
+			(channel == DEV_UART && owner != &xmsg_uart_tx_queue)) {
+		return;
+	}
 	clear_perm_commands(true);
 	setHostTxQueue(NULL);
 	gpio_set_level(PRGEN_GPIO_NUM, 1); // PRGEN 'off'
@@ -764,7 +820,11 @@ static char* ensurePrintable(char* str, const int maxLength)
 
 void app_main(void)
 {
-	ESP_ERROR_CHECK(settings_init());
+	const esp_err_t settings_status = settings_init();
+	if (settings_status != ESP_OK) {
+		// Defaults enable only wired access. Never erase provisioned data on boot.
+		ESP_LOGE(TAG, "NVS unavailable (%d), UART defaults only", settings_status);
+	}
 	ESP_ERROR_CHECK(esp_netif_init());
 	ESP_ERROR_CHECK(esp_event_loop_create_default());
 

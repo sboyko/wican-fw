@@ -35,6 +35,8 @@ void elm327_init(
 	const int can_tres_gpio,
 	const int prgen_gpio);
 
+void elm327_reset_parser(bool lost);
+bool elm327_parser_busy(void);
 void elm327_process_cmd(const uint8_t *buf, const uint8_t len, QueueHandle_t *q, int (*fnHasNewData)());
 bool elm327_process_perm_cmd(xdev_buffer *rx_buffer);
 bool elm327_process_idle_cmd(xdev_buffer *rx_buffer);

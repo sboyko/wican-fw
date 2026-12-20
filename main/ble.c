@@ -784,12 +784,14 @@ static void gatts_profile_event_handler(esp_gatts_cb_event_t event,
             if(profile_handle_table[IDX_VALUE_COMM_TX] == param->write.handle)
             {
 				rx_buffer.dev_channel = DEV_BLE;
+				rx_buffer.rx_epoch = host_rx_epoch(DEV_BLE);
 
 				int offset = 0;
 				while (offset < param->write.len) {
 					rx_buffer.usLen = MIN(param->write.len - offset, sizeof(rx_buffer.ucElement));
 					memcpy(rx_buffer.ucElement, param->write.value + offset, rx_buffer.usLen);
 					if (xQueueSend(*xBle_RX_Queue, &rx_buffer, pdMS_TO_TICKS(2)) != pdTRUE) {
+						host_rx_lost(DEV_BLE);
 						ESP_LOGW(TAG, "BLE rx_queue overflow, tx_queue = %d", uxQueueMessagesWaiting(*xBle_TX_Queue));
 						break;
 					}

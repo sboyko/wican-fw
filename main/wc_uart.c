@@ -152,6 +152,7 @@ static void uart_rx_task(void *arg)
 						if (uart_mode == UART_GPS) {
 							xQueueSend(gps_rx_queue, &io_buffer, pdMS_TO_TICKS(10));
 						} else {
+							io_buffer.rx_epoch = host_rx_epoch(DEV_UART);
 							while (xQueueSend(*xuart_rx_queue, &io_buffer, pdMS_TO_TICKS(10)) != pdTRUE) {
 								uart_send_wait(WICAN_RX_QUEUE_SIZE);
 							}
@@ -174,6 +175,9 @@ static void uart_rx_task(void *arg)
 					uart_get_buffered_data_len(uart_num, &buffered_len);
 				}
 			} else if (event.type == UART_FIFO_OVF || event.type == UART_BUFFER_FULL) {
+				if (uart_mode == UART_USB) {
+					host_rx_lost(DEV_UART);
+				}
 				// Сброс при переполнении, чтобы приём не завис
 				uart_flush_input(uart_num);
 				xQueueReset(uart0_queue);

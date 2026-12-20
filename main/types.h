@@ -37,8 +37,16 @@ typedef struct __xdev_buffer
 {
 	int usLen;
 	uint8_t ucElement[DEV_BUFFER_LENGTH];
-	dev_channel_t dev_channel;
+	uint8_t dev_channel;
+	uint16_t rx_epoch;
 } xdev_buffer;
+
+_Static_assert(sizeof(xdev_buffer) == 72, "Unexpected RX queue item size");
+
+// A new epoch invalidates queued chunks, including a blocked sender's copy.
+uint16_t host_rx_epoch(dev_channel_t channel);
+void host_rx_lost(dev_channel_t channel);
+bool host_rx_current(void);
 
 typedef struct
 {

@@ -103,15 +103,7 @@ esp_err_t settings_init()
 	// If BLOCK_KEY3 is empty, the HMAC key will be auto-generated and burned in here.
 	esp_err_t ret = nvs_flash_init();
 
-	// If the 'nvs' partition contained old (unencrypted) data, or if the partition layout has become corrupted
-	if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-		// Erase the NVS partition in Flash (the HMAC key in eFuse remains untouched)
-		ESP_ERROR_CHECK(nvs_flash_erase());
-		// Repeat initialize — now the driver will allocate empty pages in an already encrypted state
-		ret = nvs_flash_init();
-	}
-	ESP_ERROR_CHECK(ret);
-
+	// Preserve the partition for recovery with compatible firmware.
 	s_initialized = (ret == ESP_OK);
 
 	if (s_mutex == NULL) {
@@ -207,6 +199,9 @@ bool settings_enciphered()
  */
 esp_err_t settings_reset(const bool eraseNvs)
 {
+	if (!s_initialized) {
+		return ESP_ERR_INVALID_STATE;
+	}
 	configASSERT(s_mutex != NULL);
 
 	if (s_mutex != NULL) {
@@ -247,6 +242,9 @@ int32_t settings_get_int(const settings_id_t id)
 		return 0;
 	}
 	const cfg_desc_t *desc = &s_descriptors[id];
+	if (!s_initialized) {
+		return desc->i32.default_val;
+	}
 
 	configASSERT(s_mutex != NULL);
 	if (s_mutex != NULL) {
