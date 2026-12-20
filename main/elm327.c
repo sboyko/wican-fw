@@ -719,11 +719,13 @@ static char* elm327_set_protocol(const char* command_str)
 		return (char*)ok_str;
 	}
 
+	if (!can_disable()) {
+		return (char*)question_mark_str;
+	}
+
 	elm327_config.bitrate_index = bitrate_to_index(bitrate);
 	elm327_config.extd = extd;
 	elm327_config.terminal_resistor = terminalR;
-
-	can_disable();
 
 	can_set_bitrate(elm327_config.bitrate_index);
 	if (can_terminalR_gpio != GPIO_NUM_NC) {
@@ -959,7 +961,7 @@ static void close_skip_mode()
 	}
 }
 
-static void elm327_request_wait_answer(uint8_t req_expected_rsp, twai_message_t *txframe, bool fc_less_mode, char *rsp, QueueHandle_t *queue, int (*fnHasNewData)());
+static void elm327_request_wait_answer(uint16_t req_expected_rsp, twai_message_t *txframe, bool fc_less_mode, char *rsp, QueueHandle_t *queue, int (*fnHasNewData)());
 
 /*__attribute__((optimize("O0")))*/ static void elm327_request(const char *cmd, const size_t cmd_len, bool fc_less_mode, char *rsp, QueueHandle_t *queue, int (*fnHasNewData)())
 {
@@ -973,7 +975,7 @@ static void elm327_request_wait_answer(uint8_t req_expected_rsp, twai_message_t 
 	txframe.rtr = 0;
 	txframe.self = 0;
 
-	uint8_t req_expected_rsp = 0xFF;
+	uint16_t req_expected_rsp = UINT16_MAX;
 
 	// If the command length is odd then the last digit is the number of frames
 	// to expect in response. This is an optimization supported by the ELM327
@@ -985,7 +987,7 @@ static void elm327_request_wait_answer(uint8_t req_expected_rsp, twai_message_t 
 		req_expected_rsp = elm327_parse_hex_char(cmd[cmd_len - 1]);
 		if(req_expected_rsp > 0x0F)
 		{
-			req_expected_rsp = 0xFF;
+			req_expected_rsp = UINT16_MAX;
 		}
 	}
 	ESP_LOGI(TAG, "req_expected_rsp = %u", req_expected_rsp);
@@ -1020,7 +1022,7 @@ static void elm327_request_wait_answer(uint8_t req_expected_rsp, twai_message_t 
 
 	elm327_waiting_answer = true;
 	if (can_tx_task(&txframe) != ESP_OK) {
-		if (req_expected_rsp != 0 && req_expected_rsp != 0xFF) {
+		if (req_expected_rsp != 0 && req_expected_rsp != UINT16_MAX) {
 			elm327_waiting_answer = false;
 			elm327_response(can_is_enabled() ? "CANERROR\r>" : "?\r>", 0, queue);
 			close_skip_mode();
@@ -1034,14 +1036,14 @@ static void elm327_request_wait_answer(uint8_t req_expected_rsp, twai_message_t 
 	elm327_waiting_answer = false;
 }
 
-static void elm327_request_wait_answer(uint8_t req_expected_rsp, twai_message_t *txframe, bool fc_less_mode, char *rsp, QueueHandle_t *queue, int (*fnHasNewData)())
+static void elm327_request_wait_answer(uint16_t req_expected_rsp, twai_message_t *txframe, bool fc_less_mode, char *rsp, QueueHandle_t *queue, int (*fnHasNewData)())
 {
 	TickType_t totalMs = (elm327_config.req_timeout*4.096) / portTICK_PERIOD_MS;
 	const int64_t txtime = esp_timer_get_time();
 	const int response_reset_divider = (settings_get_int(CFG_WIC_HSI) & WIC_HSI_WEB) == WIC_HSI_WEB ? 5 : 10;
 
 	bool rsp_found = false;
-	uint8_t number_of_rsp = 0;
+	uint16_t number_of_rsp = 0;
 
 	uint8_t sendControlFrame = false;
 	twai_message_t rx_frame;
@@ -1085,7 +1087,9 @@ static void elm327_request_wait_answer(uint8_t req_expected_rsp, twai_message_t 
 				rx_frame.data[0] |= 0x40;
 				sendControlFrame = (frame_type == 0x10);
 				const uint16_t expectedLength = ((0x0F & rx_frame.data[0]) << 8 | rx_frame.data[1]);
-				req_expected_rsp = (uint8_t)(expectedLength / 7) + 1;
+				// First frame carries 6 bytes, then 7 per consecutive frame.
+				// Up to 586 frames for a 12-bit ISO-TP length.
+				req_expected_rsp = 1U + expectedLength / 7U;
 			}
 			else if (frame_type == 0x20 || frame_type == 0x60) // it can be Abit Ecu which supports fc-less mode
 			{
@@ -1105,8 +1109,8 @@ static void elm327_request_wait_answer(uint8_t req_expected_rsp, twai_message_t 
 			else if (frame_type == 0x30)
 			{
 				if (fc_less_mode) {
-					//ESP_LOGW(TAG, "skip CanTP CF (%s)", (req_expected_rsp != 0xFF && req_expected_rsp == number_of_rsp) ? "ok" : "fail");
-					assert(req_expected_rsp != 0xFF && req_expected_rsp == number_of_rsp);
+					//ESP_LOGW(TAG, "skip CanTP CF (%s)", (req_expected_rsp != UINT16_MAX && req_expected_rsp == number_of_rsp) ? "ok" : "fail");
+					assert(req_expected_rsp != UINT16_MAX && req_expected_rsp == number_of_rsp);
 					break;
 				}
 				// This is a flow control frame from an ECU
@@ -1127,7 +1131,7 @@ static void elm327_request_wait_answer(uint8_t req_expected_rsp, twai_message_t 
 				rx_frame_data_length = rx_frame.data[0];
 			}
 
-			const bool rsp_complete = (req_expected_rsp != 0xFF && req_expected_rsp == number_of_rsp);
+			const bool rsp_complete = (req_expected_rsp != UINT16_MAX && req_expected_rsp == number_of_rsp);
 
 			if (elm327_config.uds_rps_skip_size > 0
 					&& memcmp(elm327_config.uds_rps_skip_prefix, rx_frame.data, elm327_config.uds_rps_skip_size) == 0

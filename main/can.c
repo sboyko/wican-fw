@@ -19,6 +19,7 @@
  */
 
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 
 #include "esp_log_wican.h"
 #include "can.h"
@@ -56,6 +57,11 @@ static uint8_t datarate = CAN_500K;
 //static uint32_t mask = 0xFFFFFFFF;
 //static uint32_t filter = 0;
 static can_cfg_t can_cfg;
+
+// Serialize TX alerts, recovery and driver lifetime. Never hold this lock
+// across twai_receive(): RX must drain frames while TX waits for an ACK.
+static StaticSemaphore_t can_lock_storage;
+static SemaphoreHandle_t can_lock;
 
 #define TWAI_GENERAL_CONFIG_DEFAULT_V2xx(controller_num, tx_io_num, rx_io_num, op_mode) { \
 	.controller_id = controller_num, \
@@ -98,7 +104,9 @@ static void can_unblock()
 
 void can_enable(void)
 {
+	xSemaphoreTake(can_lock, portMAX_DELAY);
 	if (can_cfg.bus_state == ON_BUS) {
+		xSemaphoreGive(can_lock);
 		return;
 	}
 
@@ -130,28 +138,40 @@ void can_enable(void)
 
 	can_unblock();
 	can_cfg.bus_state = ON_BUS;
+	xSemaphoreGive(can_lock);
 }
 
-void can_disable(void)
+bool can_disable(void)
 {
+	xSemaphoreTake(can_lock, portMAX_DELAY);
 	if (can_cfg.bus_state == OFF_BUS) {
-		return;
+		xSemaphoreGive(can_lock);
+		return true;
 	}
 
-	ESP_LOGW(TAG, "CAN disabling..");
+	// ESP-IDF cannot stop or uninstall a recovering controller.
+	twai_status_info_t status;
+	if (twai_get_status_info(&status) != ESP_OK || status.state == TWAI_STATE_RECOVERING) {
+		xSemaphoreGive(can_lock);
+		return false;
+	}
 
-	can_cfg.bus_state = OFF_BUS;
 	can_block();
-
-	gpio_set_level(CAN_STDBY_GPIO_NUM, 1);
-	esp_err_t resultCode = twai_stop();
-	if (resultCode != ESP_OK) {
-		ESP_LOGE(TAG, "twai_stop error: %d", resultCode);
+	if (status.state == TWAI_STATE_RUNNING) {
+		if (twai_stop() != ESP_OK) {
+			ESP_LOGW(TAG, "CAN stop failed, checking uninstall");
+		}
 	}
-	resultCode = twai_driver_uninstall();
-	if (resultCode != ESP_OK) {
-		ESP_LOGE(TAG, "twai_driver_uninstall error: %d", resultCode);
+	esp_err_t err = twai_driver_uninstall();
+	if (err == ESP_OK) {
+		can_cfg.bus_state = OFF_BUS;
+		gpio_set_level(CAN_STDBY_GPIO_NUM, 1);
+	} else {
+		ESP_LOGE(TAG, "twai_driver_uninstall error: %d", err);
+		can_unblock();
 	}
+	xSemaphoreGive(can_lock);
+	return err == ESP_OK;
 }
 
 void can_set_silent(uint8_t flag)
@@ -217,6 +237,9 @@ static void vCAN_EN_Callback( TimerHandle_t xTimer )
 }
 void can_init(uint8_t bitrate)
 {
+	if (can_lock == NULL) {
+		can_lock = xSemaphoreCreateMutexStatic(&can_lock_storage);
+	}
 	if(s_can_event_group == NULL)
 	{
 		s_can_event_group = xEventGroupCreate();
@@ -251,11 +274,37 @@ void can_init(uint8_t bitrate)
 }
 
 
+// Called between bounded RX waits or after a TX failure with can_lock held.
+// A late BUS_OFF may arrive even after the TX alert wait timed out.
+static bool can_recover_if_needed(void)
+{
+	twai_status_info_t status;
+	if (can_cfg.bus_state != ON_BUS || twai_get_status_info(&status) != ESP_OK) {
+		return true;
+	}
+	if (status.state == TWAI_STATE_RUNNING) {
+		return false;
+	}
+	if (status.state == TWAI_STATE_BUS_OFF) {
+		ESP_LOGW(TAG, "CAN bus-off, initiating recovery");
+		if (twai_initiate_recovery() != ESP_OK) {
+			ESP_LOGE(TAG, "CAN recovery failed to start");
+		}
+	} else if (status.state == TWAI_STATE_STOPPED) {
+		// Recovery completed. Discard alerts belonging to the failed TX.
+		uint32_t stale;
+		twai_read_alerts(&stale, 0);
+		if (twai_start() != ESP_OK) {
+			ESP_LOGE(TAG, "CAN restart failed");
+		}
+	}
+	return true;
+}
+
 esp_err_t can_receive(twai_message_t *message, TickType_t ticks_to_wait)
 {
 	esp_err_t ret;
 	static uint32_t rx_error;
-	static uint8_t bitrate_found = 1;
 
 	xEventGroupWaitBits(s_can_event_group,
 							CAN_ENABLE_BIT,
@@ -263,87 +312,67 @@ esp_err_t can_receive(twai_message_t *message, TickType_t ticks_to_wait)
 							pdFALSE,
 							portMAX_DELAY);
 
-	if(can_cfg.auto_bitrate)
-	{
-		ret = twai_receive(message, pdMS_TO_TICKS(10));
-
-		if(ret == ESP_OK)
-		{
-			rx_error = 0;
-			bitrate_found = 1;
-		}
-		else
-		{
-			rx_error++;
-			if(bitrate_found == 1)
-			{
-				bitrate_found = 0;
-			}
-
-			if(rx_error >=120)
-			{
-				ESP_LOGW(TAG, "try differnt baudrate");
-				rx_error = 0;
-
-				can_disable();
-				can_cfg.silent = 1;
-				datarate++;
-				datarate %= (CAN_1000K+1);
-				can_enable();
-			}
-		}
+	ret = twai_receive(message, can_cfg.auto_bitrate ? pdMS_TO_TICKS(10) : ticks_to_wait);
+	if (ret == ESP_OK) {
+		rx_error = 0;
 		return ret;
 	}
-	else
-	{
-		return twai_receive(message, ticks_to_wait);
+
+	if (xSemaphoreTake(can_lock, 0) != pdTRUE) {
+		return ret;
 	}
+	const bool recovering = can_recover_if_needed();
+	xSemaphoreGive(can_lock);
+	if (recovering) {
+		rx_error = 0;
+		return ret;
+	}
+
+	if (can_cfg.auto_bitrate && ++rx_error >= 120) {
+		rx_error = 0;
+		if (can_disable()) {
+			can_cfg.silent = 1;
+			datarate = (datarate + 1) % (CAN_1000K + 1);
+			can_enable();
+		}
+	}
+	return ret;
 }
 
 esp_err_t can_send(twai_message_t *message, TickType_t ticks_to_wait)
 {
-//	xEventGroupWaitBits(s_can_event_group,
-//							CAN_ENABLE_BIT,
-//							pdFALSE,
-//							pdFALSE,
-//							portMAX_DELAY);
-	EventBits_t uxBits = xEventGroupGetBits(s_can_event_group);
-
-	if(uxBits & CAN_ENABLE_BIT)
-	{
-		//return twai_transmit(message, ticks_to_wait);
-
-		///*
-		esp_err_t result = twai_transmit(message, ticks_to_wait);
-		if (result != ESP_OK) {
-			return result;
+	xSemaphoreTake(can_lock, portMAX_DELAY);
+	esp_err_t result = ESP_ERR_INVALID_STATE;
+	if (can_cfg.bus_state == ON_BUS && (xEventGroupGetBits(s_can_event_group) & CAN_ENABLE_BIT)) {
+		result = twai_transmit(message, ticks_to_wait);
+		if (result == ESP_OK) {
+			uint32_t alerts = 0;
+			result = twai_read_alerts(&alerts, pdMS_TO_TICKS(30));
+			if (result == ESP_OK) {
+				// BUS_OFF takes precedence even if TX_SUCCESS was latched too.
+				if (alerts & TWAI_ALERT_BUS_OFF) {
+					result = ESP_ERR_INVALID_STATE;
+				} else if (!(alerts & TWAI_ALERT_TX_SUCCESS)) {
+					result = ESP_FAIL;
+				}
+			}
 		}
-
-		uint32_t alerts = 0;
-
-		result = twai_read_alerts(&alerts, pdMS_TO_TICKS(30));
-		if (result == ESP_ERR_TIMEOUT) {
-			return result;
+		if (result != ESP_OK && can_recover_if_needed()) {
+			// Do not retry a frame from the failed session.
+			result = ESP_ERR_INVALID_STATE;
 		}
-		if (result != ESP_OK) {
-			ESP_LOGE(TAG, "twai_read_alerts() fails: 0x%04X", result);
-			return result;
-		}
-
-		if ((alerts & TWAI_ALERT_TX_SUCCESS) != TWAI_ALERT_TX_SUCCESS) {
-			ESP_LOGE(TAG, "unexpected alerts: 0x%04X", (unsigned int)alerts);
-		}
-		return result;
-		//*/
-
 	}
-	else return ESP_ERR_INVALID_STATE;
+	xSemaphoreGive(can_lock);
+	return result;
 }
 
-bool can_is_enabled()
+bool can_is_enabled(void)
 {
-	if (xEventGroupGetBits(s_can_event_group) & CAN_ENABLE_BIT) {
-		return can_cfg.bus_state == ON_BUS;
-	}
-	return false;
+	twai_status_info_t status;
+	xSemaphoreTake(can_lock, portMAX_DELAY);
+	const bool enabled = can_cfg.bus_state == ON_BUS &&
+		(xEventGroupGetBits(s_can_event_group) & CAN_ENABLE_BIT) &&
+		twai_get_status_info(&status) == ESP_OK && status.state == TWAI_STATE_RUNNING;
+	xSemaphoreGive(can_lock);
+	return enabled;
 }

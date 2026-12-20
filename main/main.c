@@ -407,8 +407,7 @@ static void can_rx_task(void *pvParameters)
 			} else { // no activity on WiCAN
 				if (can_disable_request_time == 0) {
 					can_disable_request_time = esp_timer_get_time();
-				} else if (esp_timer_get_time() - can_disable_request_time > 6000*1000) { // doubled PING time before actual CAN disabling
-					can_disable();
+				} else if (esp_timer_get_time() - can_disable_request_time > 6000*1000 && can_disable()) { // doubled PING time before actual CAN disabling
 					gpio_set_level(CAN_TRES_GPIO_NUM, 1); // CAN TR 'off'
 				}
 			}
