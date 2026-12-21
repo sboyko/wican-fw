@@ -92,25 +92,7 @@ bool gps_serial_send_buffer(const char* str, const uint16_t length)
 		return false;
 	}
 
-	xdev_tx_buffer tx_buffer;
-
-	const int totalLength = (length == 0 ? strlen(str) : length);
-	int offset = 0;
-
-	while (offset < totalLength) {
-		tx_buffer.usLen = MIN(totalLength - offset, sizeof(tx_buffer.ucElement));
-		memcpy(tx_buffer.ucElement, str + offset, tx_buffer.usLen);
-
-		if (xQueueSend(*uart_tx_queue, &tx_buffer, pdMS_TO_TICKS(10)) != pdTRUE) {
-			ESP_LOGE(TAG, "xQueueSend() fails");
-			return false;
-		}
-		offset += tx_buffer.usLen;
-	
-		ESP_LOG_BUFFER_HEXDUMP(TAG, tx_buffer.ucElement, tx_buffer.usLen, ESP_LOG_INFO);
-	}
-
-	return true;
+	return tx_enqueue_message(*uart_tx_queue, str, length ? length : strlen(str), 10);
 }
 
 void gps_wait_enabled(const uint32_t xTicksToWait)

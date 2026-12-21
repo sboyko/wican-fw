@@ -120,8 +120,12 @@ void wican_debug_core_dump(
 				sprintf(chunk_out + i * 2, "%02X", map_ptr[offset + i]);
 			}
 
-			send_to_host(chunk_out, to_read * 2, q);
-			send_to_host("\r", 0, q);
+			chunk_out[to_read * 2] = '\r';
+			if (!send_to_host(chunk_out, to_read * 2 + 1, q)) {
+				esp_partition_munmap(map_handle);
+				free(chunk_out);
+				return; // Keep the dump for a later retry.
+			}
 		}
 
 		esp_partition_munmap(map_handle);

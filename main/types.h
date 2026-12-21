@@ -48,6 +48,9 @@ typedef struct
 
 _Static_assert(sizeof(xdev_tx_buffer) == 33, "Unexpected TX queue item size");
 
+// Enqueue a complete message, including any delimiters. Length is in bytes.
+bool tx_enqueue_message(QueueHandle_t queue, const char *data, size_t length, uint32_t timeout_ms);
+
 // Updates status of recent send() task (both CAN and K-Line).
 // Called from elm327 commands processor.
 void notify_send_status(const bool sent);

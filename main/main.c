@@ -18,6 +18,8 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 #include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
+#include <freertos/task.h>
 #include <driver/twai.h>
 #include <driver/ledc.h>
 #include <esp_mac.h>
@@ -69,7 +71,7 @@ static QueueHandle_t xMsg_Rx_Queue, xmsg_mqtt_rx_queue, xmsg_kline_rx_queue;
 static QueueHandle_t eventTx_Queue = NULL; // one-sized queue to post 'host_txQueue' changes event
 
 static _Atomic(QueueHandle_t*) host_txQueue = NULL;
-static int64_t host_tx_last_time = 0; // last time we successfully scheduled send message to host
+static atomic_uint host_tx_last_tick; // last time we successfully scheduled send message to host
 static int64_t host_rx_last_time = 0; // last time we successfully received message from host (or fake-received when bulk-mode)
 static const TickType_t RESPONSE_TICKS = pdMS_TO_TICKS(20);
 
@@ -159,48 +161,77 @@ static bool hasHostTxConnection()
 	return esp_timer_get_time() - host_rx_last_time < 6000*1000; // doubled PING time
 }
 
-//TODO: make this pretty?
-bool host_tx_task(const char* str, uint32_t len, QueueHandle_t *q)
+static StaticSemaphore_t tx_lock_storage;
+static SemaphoreHandle_t tx_lock;
+static atomic_uint tx_generation;
+
+// All producers use this lock. Consumers only free slots and never take it.
+bool tx_enqueue_message(QueueHandle_t queue, const char *data, size_t length, uint32_t timeout_ms)
 {
-	if (str == NULL || q == NULL) {
-        return false;
-    }
-
-	QueueHandle_t const tx_queue = *q;
-    if (tx_queue == NULL) {
-        return false;
-    }
-
-	xdev_tx_buffer xsend_buffer;
-
-	const int totalLength = (len == 0 ? strlen(str) : len);
-	int offset = 0;
-
-	while (offset < totalLength) {
-		if (!hasHostTxConnection()) { // addition guard
-			return false;
-		}
-		
-		xsend_buffer.usLen = MIN(totalLength - offset, sizeof(xsend_buffer.ucElement));
-		memcpy(xsend_buffer.ucElement, str + offset, xsend_buffer.usLen);
-		if (xQueueSend( tx_queue, &xsend_buffer, pdMS_TO_TICKS(100) ) != pdTRUE) {
-
-			ESP_LOGE(TAG, "TX queue full: TCP=%d, len=%u, offset=%u, waiting=%u, free=%u",
-				tx_queue == xMsg_Tx_Queue,
-				(unsigned)totalLength,
-				(unsigned)offset,
-				(unsigned)uxQueueMessagesWaiting(tx_queue),
-				(unsigned)uxQueueSpacesAvailable(tx_queue));
-
-			return false;
-		}
-		offset += xsend_buffer.usLen;
-	
-		// ESP_LOG_BUFFER_HEXDUMP(TAG, xsend_buffer.ucElement, xsend_buffer.usLen, ESP_LOG_INFO);
+	if (!queue || !data) {
+		return false;
+	}
+	if (!length) {
+		return true;
 	}
 
-	host_tx_last_time = esp_timer_get_time();
+	xdev_tx_buffer item;
+	const size_t slots = 1 + (length - 1) / sizeof(item.ucElement);
+	const unsigned generation = atomic_load(&tx_generation);
+	const TickType_t start = xTaskGetTickCount();
+	const TickType_t limit = pdMS_TO_TICKS(timeout_ms);
+	TickType_t remaining = limit;
 
+	while (xSemaphoreTake(tx_lock, remaining) == pdTRUE) {
+		if (generation != atomic_load(&tx_generation)) {
+			xSemaphoreGive(tx_lock);
+			return false;
+		}
+
+		// Reserve the entire message before exposing its first fragment.
+		// A single fragment can use the queue's own capacity check.
+		if (slots == 1 || uxQueueSpacesAvailable(queue) >= slots) {
+			size_t offset = 0;
+			while (offset < length) {
+				item.usLen = MIN(length - offset, sizeof(item.ucElement));
+				memcpy(item.ucElement, data + offset, item.usLen);
+				if (xQueueSend(queue, &item, 0) != pdTRUE) {
+					configASSERT(offset == 0);
+					break;
+				}
+				offset += item.usLen;
+			}
+			if (offset == length) {
+				xSemaphoreGive(tx_lock);
+				return true;
+			}
+		}
+		xSemaphoreGive(tx_lock);
+
+		// Do not block disconnects or unrelated queues while waiting for space.
+		if (xTaskGetTickCount() - start >= limit) {
+			break;
+		}
+		vTaskDelay(1);
+		const TickType_t elapsed = xTaskGetTickCount() - start;
+		remaining = elapsed < limit ? limit - elapsed : 0;
+	}
+	return false;
+}
+
+bool host_tx_task(const char* str, uint32_t len, QueueHandle_t *q)
+{
+	if (!str || !q || !*q || !hasHostTxConnection()) {
+		return false;
+	}
+
+	const size_t length = len ? len : strlen(str);
+	if (!tx_enqueue_message(*q, str, length, 100)) {
+		ESP_LOGE(TAG, "TX enqueue failed: len=%u, free=%u",
+				(unsigned)length, (unsigned)uxQueueSpacesAvailable(*q));
+		return false;
+	}
+	atomic_store(&host_tx_last_tick, xTaskGetTickCount());
 	return true;
 }
 
@@ -236,7 +267,10 @@ static bool setHostTxQueue(QueueHandle_t* const queue)
 			return true;
 		}
 		ESP_LOGW(TAG, "to NULL");
+		xSemaphoreTake(tx_lock, portMAX_DELAY);
+		atomic_fetch_add(&tx_generation, 1);
 		xQueueReset(*old_txQueue);
+		xSemaphoreGive(tx_lock);
 	}
 	 else if (queue == &xmsg_uart_tx_queue) {
 		ESP_LOGW(TAG, "to USB");
@@ -586,7 +620,7 @@ static void ping_pong_task(void *pvParameters)
 		// Acts so that WiCAN won't be silent for more than 500 ms.
 		// As the result host would respond with PING in case of no-send for over then 3s and also not in bulk-mode.
 		//
-		if (esp_timer_get_time() - host_tx_last_time > 500*1000) { // no send to host for 500ms
+		if (xTaskGetTickCount() - atomic_load(&host_tx_last_tick) > pdMS_TO_TICKS(500)) { // no send to host for 500ms
 			QueueHandle_t* const txQueue = getHostTxQueue();
 			if (txQueue && uxQueueMessagesWaiting(*txQueue) == 0) {
 				host_tx_task("\r", 0, txQueue);
@@ -707,9 +741,8 @@ bool process_incoming_data(const xdev_buffer* rx_buffer, const size_t timeout_ms
 	if (tx_queue) {
 		ESP_LOGE(TAG, "RX overflow (channel %d, TX size = %d)", (int)rx_buffer->dev_channel, uxQueueMessagesWaiting(*tx_queue));
 
-		xdev_tx_buffer tx_buffer;
-		tx_buffer.usLen = snprintf((char*)tx_buffer.ucElement, sizeof(tx_buffer.ucElement), "rx_overflow_CANERROR\r>");
-		if (xQueueSend(*tx_queue, &tx_buffer, pdMS_TO_TICKS(2)) != pdTRUE) {
+		static const char overflow[] = "rx_overflow_CANERROR\r>";
+		if (!tx_enqueue_message(*tx_queue, overflow, sizeof(overflow) - 1, 2)) {
 			ESP_LOGE(TAG, "Failed to send overflow message (channel %d)", (int)rx_buffer->dev_channel);
 		}
 	}
@@ -797,6 +830,7 @@ static char* ensurePrintable(char* str, const int maxLength)
 
 void app_main(void)
 {
+	tx_lock = xSemaphoreCreateMutexStatic(&tx_lock_storage);
 	const esp_err_t settings_status = settings_init();
 	if (settings_status != ESP_OK) {
 		// Defaults enable only wired access. Never erase provisioned data on boot.
