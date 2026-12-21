@@ -123,6 +123,7 @@ struct esp_websocket_client {
     bool                        wait_for_pong_resp;
     _Atomic bool                ready_to_send;
 	uint32_t                    connection_id;
+    _Atomic uint32_t            abort_session;
     EventGroupHandle_t          status_bits;
     xSemaphoreHandle            lock;
     char                        *rx_buffer;
@@ -168,6 +169,7 @@ static esp_err_t esp_websocket_client_dispatch_event(esp_websocket_client_handle
     esp_websocket_event_data_t event_data;
 
     event_data.client = client;
+    event_data.connection_id = client->connection_id;
     event_data.user_context = client->config->user_context;
     event_data.data_ptr = data;
     event_data.data_len = data_len;
@@ -824,6 +826,10 @@ static void esp_websocket_client_task(void *pv)
             break;
         }
 
+        if (client->state == WEBSOCKET_STATE_CONNECTED &&
+                client->abort_session == client->connection_id) {
+            client->state = WEBSOCKET_STATE_ABORT_PENDING;
+        }
         switch ((int)client->state) {
             case WEBSOCKET_STATE_INIT:
                 if (esp_transport_connect(client->transport,
@@ -837,7 +843,12 @@ static void esp_websocket_client_task(void *pv)
                 ESP_LOGW(TAG, "Transport connected to %s://%s:%d/%s", client->config->scheme, client->config->host, client->config->port, client->config->path);
 
 				xEventGroupClearBits(client->status_bits, CLOSE_FRAME_SENT_BIT);
-                client->connection_id += 1;
+                // Unique even if a destroyed client address is reused.
+                static _Atomic uint32_t next_session;
+                do {
+                    client->connection_id = ++next_session;
+                } while (!client->connection_id);
+                client->abort_session = 0;
                 client->state = WEBSOCKET_STATE_CONNECTED;
                 client->wait_for_pong_resp = false;
                 client->ping_tick_ms = _tick_get_ms();
@@ -1110,7 +1121,9 @@ int esp_websocket_client_send_bin(esp_websocket_client_handle_t client, const ch
     return esp_websocket_client_send_with_opcode(client, WS_TRANSPORT_OPCODES_BINARY, (const uint8_t *)data, len, timeout);
 }
 
-static int ws_send_pinned(esp_websocket_client_handle_t client, ws_transport_opcodes_t opcode, const uint8_t *data, int len, TickType_t timeout)
+#define WS_TX_NOT_STARTED (-2)
+
+static int ws_send_pinned(esp_websocket_client_handle_t client, ws_transport_opcodes_t opcode, const uint8_t *data, int len, TickType_t timeout, uint32_t session)
 {
     if (client == NULL || len < 0 ||
         (len > 0 && data == NULL) ||
@@ -1137,7 +1150,7 @@ static int ws_send_pinned(esp_websocket_client_handle_t client, ws_transport_opc
 
         if (!first_attempt && !infinite && elapsed >= timeout_ms) {
             ESP_LOGE(TAG, "WS TX readiness timeout");
-            return ESP_FAIL;
+            return session ? WS_TX_NOT_STARTED : ESP_FAIL;
         }
 
         TickType_t lock_wait = portMAX_DELAY;
@@ -1156,7 +1169,7 @@ static int ws_send_pinned(esp_websocket_client_handle_t client, ws_transport_opc
                                     lock_wait) != pdPASS) {
             client->ready_to_send = false;
             ESP_LOGE(TAG, "WS TX lock timeout");
-            return ESP_FAIL;
+            return session ? WS_TX_NOT_STARTED : ESP_FAIL;
         }
 
         client->ready_to_send = false;
@@ -1166,6 +1179,9 @@ static int ws_send_pinned(esp_websocket_client_handle_t client, ws_transport_opc
             goto unlock_and_return;
         }
 
+        if (session && (client->connection_id != session || client->abort_session == session)) {
+            goto unlock_and_return;
+        }
         if (first_attempt) {
             connection_id = client->connection_id;
             first_attempt = false;
@@ -1181,6 +1197,7 @@ static int ws_send_pinned(esp_websocket_client_handle_t client, ws_transport_opc
         if (!infinite) {
             if (timeout != 0 && used >= timeout_ms) {
                 ESP_LOGW(TAG, "WS TX readiness timeout");
+                ret = session ? WS_TX_NOT_STARTED : ESP_FAIL;
                 goto unlock_and_return;
             }
 
@@ -1202,6 +1219,7 @@ static int ws_send_pinned(esp_websocket_client_handle_t client, ws_transport_opc
                           esp_transport_poll_write(client->transport, poll_ms);
         if (ready > 0) {
             if (timeout != 0 && _tick_get_ms() >= deadline_ms) {
+                ret = session ? WS_TX_NOT_STARTED : ESP_FAIL;
                 goto unlock_and_return;
             }
             const ws_frame_result_t result = ws_write_frames(client, opcode, data, len,
@@ -1233,7 +1251,7 @@ static int ws_send_pinned(esp_websocket_client_handle_t client, ws_transport_opc
         if (!infinite &&
             _tick_get_ms() - start_ms >= timeout_ms) {
             ESP_LOGW(TAG, "WS TX readiness timeout");
-            return ESP_FAIL;
+            return session ? WS_TX_NOT_STARTED : ESP_FAIL;
         }
 
         // Allow RX and control frames to proceed.
@@ -1250,7 +1268,32 @@ static int esp_websocket_client_send_with_opcode(esp_websocket_client_handle_t c
     if (!ws_pin_sender(client)) {
         return ESP_FAIL;
     }
-    const int ret = ws_send_pinned(client, opcode, data, len, timeout);
+    const int ret = ws_send_pinned(client, opcode, data, len, timeout, 0);
+    portENTER_CRITICAL(&live_lock);
+    --client->senders;
+    portEXIT_CRITICAL(&live_lock);
+    return ret;
+}
+
+int esp_websocket_client_send_queued(esp_websocket_client_handle_t client, uint32_t session,
+                                     const char *data, int len, TickType_t timeout)
+{
+    if (!session || !ws_pin_sender(client)) {
+        return ESP_FAIL;
+    }
+    int ret = ws_send_pinned(client, WS_TRANSPORT_OPCODES_BINARY,
+                             (const uint8_t *)data, len, timeout, session);
+    if (ret == WS_TX_NOT_STARTED) {
+        // Only a lock/readiness timeout before the very first byte is replayable.
+        ret = ws_send_pinned(client, WS_TRANSPORT_OPCODES_BINARY,
+                             (const uint8_t *)data, len, pdMS_TO_TICKS(250), session);
+    }
+    if (ret != len) {
+        // A lock timeout cannot close the transport from this task.
+        // The owner checks the session before acting on the request.
+        client->abort_session = session;
+        ret = ESP_FAIL;
+    }
     portENTER_CRITICAL(&live_lock);
     --client->senders;
     portEXIT_CRITICAL(&live_lock);

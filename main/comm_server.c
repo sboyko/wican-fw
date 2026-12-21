@@ -54,7 +54,6 @@ static void tcp_rx_task(void *pvParameters)
 	}
 
     xdev_buffer rx_buffer;
-	rx_buffer.dev_channel = DEV_WIFI;
 
 wait_skt_rx:
 	xEventGroupWaitBits(
@@ -72,38 +71,40 @@ wait_skt_rx:
 		}
 
 		const int len = recv(current_sock, ws_data, RX_BUF_SIZE, 0);
-        {
-        	//check if sock still connected?
-			if (len < 0) {
-				if (errno == EINTR) {
-					continue; // Interrupted by a signal, repeating
-				}
-				xEventGroupSetBits( xSocketEventGroup, PORT_CLOSED_BIT );
-				xEventGroupClearBits( xSocketEventGroup, PORT_OPEN_BIT );
-				ESP_LOGE(TAG, "Error occurred during receiving: errno %d", errno);
-				goto wait_skt_rx;
 
-			}
-			else if (len == 0) {
-				xEventGroupSetBits( xSocketEventGroup, PORT_CLOSED_BIT );
-				xEventGroupClearBits( xSocketEventGroup, PORT_OPEN_BIT );
-				ESP_LOGW(TAG, "Connection closed");
-				goto wait_skt_rx;
-			}
-			else {
-				int offset = 0;
-				while (offset < len) {
-					rx_buffer.usLen = MIN(len - offset, sizeof(rx_buffer.ucElement));
-					memcpy(rx_buffer.ucElement, ws_data + offset, rx_buffer.usLen);
-					xQueueSend( *xRX_Queue, &rx_buffer, portMAX_DELAY );
-					offset += rx_buffer.usLen;
+		if (current_session != atomic_load(&tcp_session_id)) {
+			goto wait_skt_rx;
+		}
 
-					if (current_session != atomic_load(&tcp_session_id)) {
-						break;
-					}
-				}
+		if (len < 0) {
+			if (errno == EINTR) {
+				continue; // Interrupted by a signal, repeating
 			}
-        }
+			xEventGroupSetBits( xSocketEventGroup, PORT_CLOSED_BIT );
+			xEventGroupClearBits( xSocketEventGroup, PORT_OPEN_BIT );
+			ESP_LOGE(TAG, "Error occurred during receiving: errno %d", errno);
+			goto wait_skt_rx;
+
+		}
+		else if (len == 0) {
+			xEventGroupSetBits( xSocketEventGroup, PORT_CLOSED_BIT );
+			xEventGroupClearBits( xSocketEventGroup, PORT_OPEN_BIT );
+			ESP_LOGW(TAG, "Connection closed");
+			goto wait_skt_rx;
+		}
+		else {
+			rx_buffer.dev_channel = DEV_WIFI;
+
+			int offset = 0;
+			while (offset < len) {
+				rx_buffer.usLen = MIN(len - offset, sizeof(rx_buffer.ucElement));
+				memcpy(rx_buffer.ucElement, ws_data + offset, rx_buffer.usLen);
+				if (!process_incoming_data(&rx_buffer, portMAX_DELAY, xTX_Queue)) {
+					break;
+				}
+				offset += rx_buffer.usLen;
+			}
+		}
 
 	}
 }
@@ -134,9 +135,9 @@ wait_skt_tx:
 			continue;
 		}
 
-		int offset = 0;
 		const int64_t deadline = esp_timer_get_time() + 3500;
 
+		int offset = 0;
 		while (true) {
 			memcpy(ws_data + offset, tx_buffer.ucElement, tx_buffer.usLen);
 			offset += tx_buffer.usLen;
@@ -157,69 +158,71 @@ wait_skt_tx:
 			}
 		}
 
+		const int current_sock = sock;
+		const unsigned current_session = atomic_load(&tcp_session_id);
+		if (current_sock < 0) {
+			goto wait_skt_tx;
+		}
+
+		int timeoutRetries = 2;
+		int nomemRetries = 10;
+
+		int to_write = offset;
+		while (to_write > 0)
 		{
-			const int current_sock = sock;
-			const unsigned current_session = atomic_load(&tcp_session_id);
-			if (current_sock < 0) {
+			const int64_t t0 = esp_timer_get_time();
+
+			const int written = send(current_sock, ws_data + (offset - to_write), to_write, 0);
+			const int send_errno = errno;
+
+			const int64_t dt = esp_timer_get_time() - t0;
+			if (dt > 30000) {
+				ESP_LOGW(TAG,
+					"send: %lld ms, len=%d, written=%d, queue=%u",
+					(long long)(dt / 1000),
+					to_write,
+					written,
+					(unsigned)uxQueueMessagesWaiting(*xTX_Queue));
+			}
+
+			if (written < 0)
+			{
+				if (send_errno == EINTR) {
+					continue; // Interrupted by a signal, repeating
+				}
+				else if (send_errno == ENOMEM) {
+					ESP_LOGE(TAG, "Error occurred during sending: ENOMEM");
+
+					nomemRetries -= 1;
+					if (nomemRetries > 0) {
+						vTaskDelay(pdMS_TO_TICKS(3));
+						continue; // retry sending
+					}
+				}
+				else if (send_errno == EWOULDBLOCK) {
+					ESP_LOGE(TAG, "Error occurred during sending: EWOULDBLOCK");
+
+					timeoutRetries -= 1;
+					if (timeoutRetries > 0) {
+						continue; // retry sending
+					}
+				}
+				else {
+					ESP_LOGE(TAG, "Error occurred during sending: errno %d", send_errno);
+				}
+
+				xEventGroupSetBits( xSocketEventGroup, PORT_CLOSED_BIT );
+				xEventGroupClearBits( xSocketEventGroup, PORT_OPEN_BIT );
 				goto wait_skt_tx;
 			}
-
-			int timeoutRetries = 2;
-			int nomemRetries = 10;
-
-			int to_write = offset;
-			while (to_write > 0)
-			{
-				const int64_t t0 = esp_timer_get_time();
-
-				const int written = send(current_sock, ws_data + (offset - to_write), to_write, 0);
-				const int send_errno = errno;
-
-				const int64_t dt = esp_timer_get_time() - t0;
-				if (dt > 30000) {
-					ESP_LOGW(TAG,
-						"send: %lld ms, len=%d, written=%d, queue=%u",
-						(long long)(dt / 1000),
-						to_write,
-						written,
-						(unsigned)uxQueueMessagesWaiting(*xTX_Queue));
-				}
-
-				if (written < 0)
-				{
-					if (send_errno == EINTR) {
-						continue; // Interrupted by a signal, repeating
-					} else if (send_errno == ENOMEM) {
-						ESP_LOGE(TAG, "Error occurred during sending: ENOMEM");
-
-						nomemRetries -= 1;
-						if (nomemRetries > 0) {
-							vTaskDelay(pdMS_TO_TICKS(3));
-							continue; // retry sending
-						}
-					} else if (send_errno == EWOULDBLOCK) {
-						ESP_LOGE(TAG, "Error occurred during sending: EWOULDBLOCK");
-
-						timeoutRetries -= 1;
-						if (timeoutRetries > 0) {
-							continue; // retry sending
-						}
-					} else {
-						ESP_LOGE(TAG, "Error occurred during sending: errno %d", send_errno);
-					}
-
-					xEventGroupSetBits( xSocketEventGroup, PORT_CLOSED_BIT );
-					xEventGroupClearBits( xSocketEventGroup, PORT_OPEN_BIT );
-					goto wait_skt_tx;
-				} else if (written == 0) {
-					break;
-				}
-
-				if (current_session != atomic_load(&tcp_session_id)) {
-					break;
-				}
-				to_write -= written;
+			else if (written == 0) {
+				break;
 			}
+
+			if (current_session != atomic_load(&tcp_session_id)) {
+				break;
+			}
+			to_write -= written;
 		}
 	}
 }

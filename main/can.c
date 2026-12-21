@@ -62,13 +62,15 @@ static can_cfg_t can_cfg;
 // across twai_receive(): RX must drain frames while TX waits for an ACK.
 static StaticSemaphore_t can_lock_storage;
 static SemaphoreHandle_t can_lock;
+// A timeout waiting for the interrupt does not cancel the accepted frame.
+static bool tx_pending;
 
 #define TWAI_GENERAL_CONFIG_DEFAULT_V2xx(controller_num, tx_io_num, rx_io_num, op_mode) { \
 	.controller_id = controller_num, \
 	.mode = op_mode, .tx_io = tx_io_num, .rx_io = rx_io_num, \
 	.clkout_io = TWAI_IO_UNUSED, .bus_off_io = TWAI_IO_UNUSED, \
 	.tx_queue_len = TX_QUEUE_LENGTH, .rx_queue_len = RX_QUEUE_LENGTH, \
-	.alerts_enabled = TWAI_ALERT_TX_SUCCESS | TWAI_ALERT_BUS_OFF, \
+	.alerts_enabled = TWAI_ALERT_TX_SUCCESS | TWAI_ALERT_TX_FAILED | TWAI_ALERT_BUS_OFF, \
 	.clkout_divider = 0, \
 	.intr_flags = ESP_INTR_FLAG_LEVEL1 | ESP_INTR_FLAG_IRAM \
 }
@@ -137,6 +139,7 @@ void can_enable(void)
 	twai_clear_receive_queue();
 
 	can_unblock();
+	tx_pending = false;
 	can_cfg.bus_state = ON_BUS;
 	xSemaphoreGive(can_lock);
 }
@@ -149,17 +152,20 @@ bool can_disable(void)
 		return true;
 	}
 
+	ESP_LOGW(TAG, "CAN disabling..");
+
 	// ESP-IDF cannot stop or uninstall a recovering controller.
 	twai_status_info_t status;
 	if (twai_get_status_info(&status) != ESP_OK || status.state == TWAI_STATE_RECOVERING) {
 		xSemaphoreGive(can_lock);
+		ESP_LOGE(TAG, "CAN in recovering state");
 		return false;
 	}
 
 	can_block();
 	if (status.state == TWAI_STATE_RUNNING) {
 		if (twai_stop() != ESP_OK) {
-			ESP_LOGW(TAG, "CAN stop failed, checking uninstall");
+			ESP_LOGE(TAG, "CAN stop failed, checking uninstall");
 		}
 	}
 	esp_err_t err = twai_driver_uninstall();
@@ -294,6 +300,7 @@ static bool can_recover_if_needed(void)
 		// Recovery completed. Discard alerts belonging to the failed TX.
 		uint32_t stale;
 		twai_read_alerts(&stale, 0);
+		tx_pending = false;
 		if (twai_start() != ESP_OK) {
 			ESP_LOGE(TAG, "CAN restart failed");
 		}
@@ -344,17 +351,33 @@ esp_err_t can_send(twai_message_t *message, TickType_t ticks_to_wait)
 	xSemaphoreTake(can_lock, portMAX_DELAY);
 	esp_err_t result = ESP_ERR_INVALID_STATE;
 	if (can_cfg.bus_state == ON_BUS && (xEventGroupGetBits(s_can_event_group) & CAN_ENABLE_BIT)) {
+		uint32_t alerts = 0;
+		// Alerts are shared by all sends. Consume the previous completion
+		// before submitting another frame, even when it arrived late.
+		if (tx_pending) {
+			if (twai_read_alerts(&alerts, 0) != ESP_OK || (alerts & TWAI_ALERT_BUS_OFF) ||
+					!(alerts & (TWAI_ALERT_TX_SUCCESS | TWAI_ALERT_TX_FAILED))) {
+				can_recover_if_needed();
+				xSemaphoreGive(can_lock);
+				return ESP_ERR_INVALID_STATE;
+			}
+			tx_pending = false;
+		}
+
 		result = twai_transmit(message, ticks_to_wait);
 		if (result == ESP_OK) {
-			uint32_t alerts = 0;
+			tx_pending = true;
+			alerts = 0;
 			result = twai_read_alerts(&alerts, pdMS_TO_TICKS(30));
-			if (result == ESP_OK) {
-				// BUS_OFF takes precedence even if TX_SUCCESS was latched too.
-				if (alerts & TWAI_ALERT_BUS_OFF) {
-					result = ESP_ERR_INVALID_STATE;
-				} else if (!(alerts & TWAI_ALERT_TX_SUCCESS)) {
+			if (result == ESP_OK && !(alerts & TWAI_ALERT_BUS_OFF) &&
+					(alerts & (TWAI_ALERT_TX_SUCCESS | TWAI_ALERT_TX_FAILED))) {
+				tx_pending = false;
+				if (alerts & TWAI_ALERT_TX_FAILED) {
 					result = ESP_FAIL;
 				}
+			} else {
+				// Reserve ESP_ERR_TIMEOUT for failure to enqueue.
+				result = ESP_ERR_INVALID_STATE;
 			}
 		}
 		if (result != ESP_OK && can_recover_if_needed()) {

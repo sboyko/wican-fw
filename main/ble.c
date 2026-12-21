@@ -275,6 +275,7 @@ static const uint8_t no_value = 0;
 static uint16_t spp_conn_id = 0xffff;
 static esp_gatt_if_t spp_gatts_if = 0xff;
 static atomic_bool ble_stopping = false;
+static atomic_bool reinit_scheduled = false;
 
 /* Full Database Description - Used to add attributes into the database */
 static const esp_gatts_attr_db_t gatt_db[HRS_IDX_NB] =
@@ -789,8 +790,8 @@ static void gatts_profile_event_handler(esp_gatts_cb_event_t event,
 				while (offset < param->write.len) {
 					rx_buffer.usLen = MIN(param->write.len - offset, sizeof(rx_buffer.ucElement));
 					memcpy(rx_buffer.ucElement, param->write.value + offset, rx_buffer.usLen);
-					if (xQueueSend(*xBle_RX_Queue, &rx_buffer, pdMS_TO_TICKS(2)) != pdTRUE) {
-						ESP_LOGW(TAG, "BLE rx_queue overflow, tx_queue = %d", uxQueueMessagesWaiting(*xBle_TX_Queue));
+					if (!process_incoming_data(&rx_buffer, 2, xBle_TX_Queue)) {
+						atomic_store(&reinit_scheduled, true);
 						break;
 					}
 					offset += rx_buffer.usLen;
@@ -906,6 +907,9 @@ static void gatts_profile_event_handler(esp_gatts_cb_event_t event,
 			// Error 61 (0x3d) means "CONNECTION TERMINATED DUE TO MIC FAILURE". 
 			// The Message Integrity Check (MIC) is a 4-bytes extra field added to the BLE packet when encryption is enabled. 
             ESP_LOGW(TAG, "ESP_GATTS_DISCONNECT_EVT, disconnect reason 0x%x", param->disconnect.reason);
+			if (param->disconnect.reason != ESP_GATT_CONN_TERMINATE_PEER_USER && param->disconnect.reason != ESP_GATT_CONN_TERMINATE_LOCAL_HOST) {
+				atomic_store(&reinit_scheduled, true);
+			}
 
 			if (conn_params_timer != NULL) {
 				esp_timer_stop(conn_params_timer);
@@ -1262,9 +1266,11 @@ void ble_init(QueueHandle_t *xTXp_Queue, QueueHandle_t *xRXp_Queue, uint32_t pas
 	if (xble_handle == NULL) {
 		xTaskCreate(ble_task, "ble_task", 1024*3, NULL, 5, &xble_handle);
 	}
+
+	atomic_store(&reinit_scheduled, false);
 }
 
-void ble_disable(void)
+void ble_disable()
 {
 	atomic_store(&ble_stopping, true);
 
@@ -1275,12 +1281,25 @@ void ble_disable(void)
 	vTaskDelay(pdMS_TO_TICKS(30));
 	xEventGroupClearBits(s_ble_event_group, BLE_CONNECTED_BIT | BLE_CONGEST_BIT);
 
-	esp_bluedroid_disable();
-	esp_bluedroid_deinit();
-	esp_bt_controller_disable();
-	esp_bt_controller_deinit();
+	esp_err_t ret = esp_bluedroid_disable();
+	if (ret != ESP_OK) {
+		ESP_LOGE(TAG, "esp_bluedroid_disable failed: %s", esp_err_to_name(ret));
+	}
+	ret = esp_bluedroid_deinit();
+	if (ret != ESP_OK) {
+		ESP_LOGE(TAG, "esp_bluedroid_deinit failed: %s", esp_err_to_name(ret));
+	}
+	ret = esp_bt_controller_disable();
+	if (ret != ESP_OK) {
+		ESP_LOGE(TAG, "esp_bt_controller_disable failed: %s", esp_err_to_name(ret));
+	}
+	ret = esp_bt_controller_deinit();
+	if (ret != ESP_OK) {
+		ESP_LOGE(TAG, "esp_bt_controller_deinit failed: %s", esp_err_to_name(ret));
+	}
 }
-void ble_enable(void)
+
+void ble_enable()
 {
 	if (atomic_load(&ble_stopping)) {
 		ESP_LOGW(TAG, "enable ble");
@@ -1288,6 +1307,11 @@ void ble_enable(void)
 	} else {
 		ESP_LOGW(TAG, "ble already enabled");
 	}
+}
+
+bool ble_need_restart()
+{
+	return atomic_load(&reinit_scheduled);
 }
 
 void ble_protocol_info(char *info, const size_t max_size)

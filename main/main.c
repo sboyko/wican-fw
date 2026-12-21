@@ -265,7 +265,7 @@ static bool setHostTxQueue(QueueHandle_t* const queue)
 
 static void host_rx_task(void *pvParameters)
 {
-	xdev_buffer rx_buffer;
+	xdev_buffer rx_buffer = {0};
 	host_rx_last_time = esp_timer_get_time();
 
 	while(true)
@@ -282,9 +282,7 @@ static void host_rx_task(void *pvParameters)
 		if (xQueueReceive(xMsg_Rx_Queue, &rx_buffer, pdMS_TO_TICKS(perm_delay > 0 ? perm_delay : 15)) != pdTRUE) {
 			if (!hasHostTxConnection()) { // no 'ping' for over 3s*2 (looks like AKM was terminated)
 				if (getHostTxQueue()) {
-					setHostTxQueue(NULL);
-					gpio_set_level(PRGEN_GPIO_NUM, 1); // PRGEN 'off'
-					aes_gcm_cleanup();
+					notify_connection_closed(DEV_NONE);
 					// esp_restart();
 				}
 
@@ -619,6 +617,12 @@ static void ping_pong_task(void *pvParameters)
 						wifi_network_stop();
 					}
 
+					if (ble_need_restart()) {
+						ble_disable();
+						vTaskDelay(pdMS_TO_TICKS(5));
+						ble_enable();
+					}
+
 					break;
 				}
 
@@ -643,22 +647,24 @@ static void ping_pong_task(void *pvParameters)
 					if ((wic_hsi & (WIC_HSI_WIFI | WIC_HSI_WEB)) != 0) {
 						wifi_network_start();
 						config_server_restart();
+
+						esp_err_t ret = esp_wifi_set_ps((wic_hsi & WIC_HSI_BLE) == WIC_HSI_BLE ? WIFI_PS_MIN_MODEM : WIFI_PS_NONE);
+						if (ret != ESP_OK) {
+							ESP_LOGE(TAG, "esp_wifi_set_ps failed: %s", esp_err_to_name(ret));
+						} else {
+							ESP_LOGW(TAG, "esp_wifi_set_ps set to : %s", ((wic_hsi & WIC_HSI_BLE) == WIC_HSI_BLE ? "MIN_MODEM" : "NONE"));
+						}
 					}
 
 					if ((wic_hsi & WIC_HSI_BLE) == WIC_HSI_BLE) {
+						if (ble_need_restart()) {
+							ble_disable();
+							vTaskDelay(pdMS_TO_TICKS(5));
+						}
 						ble_enable();
 					}
 
-					if ((wic_hsi & WIC_HSI_USB) == WIC_HSI_USB) {
-						// UART0 reinit
-					}
-
-					esp_err_t ret = esp_wifi_set_ps((wic_hsi & WIC_HSI_BLE) == WIC_HSI_BLE ? WIFI_PS_MIN_MODEM : WIFI_PS_NONE);
-					if (ret != ESP_OK) {
-						ESP_LOGE(TAG, "esp_wifi_set_ps failed: %s", esp_err_to_name(ret));
-					} else {
-						ESP_LOGW(TAG, "esp_wifi_set_ps set to : %s", ((wic_hsi & WIC_HSI_BLE) == WIC_HSI_BLE ? "MIN_MODEM" : "NONE"));
-					}
+					break;
 				}
 			}
 		}
@@ -685,6 +691,34 @@ void notify_connection_closed(const dev_channel_t channel)
 	clear_perm_commands(true);
 	setHostTxQueue(NULL);
 	gpio_set_level(PRGEN_GPIO_NUM, 1); // PRGEN 'off'
+
+	aes_gcm_cleanup();
+}
+
+// API (declared in types.h)
+bool process_incoming_data(const xdev_buffer* rx_buffer, const size_t timeout_ms, const QueueHandle_t* tx_queue)
+{
+	// When 'rx_buffer->usLen == 0' then used for overflow indication
+	if (rx_buffer->usLen > 0) {
+		if (xQueueSend(xMsg_Rx_Queue, rx_buffer, pdMS_TO_TICKS(timeout_ms)) == pdTRUE) {
+			return true;
+		}
+	}
+
+	if (tx_queue) {
+		ESP_LOGE(TAG, "RX overflow (channel %d, TX size = %d)", (int)rx_buffer->dev_channel, uxQueueMessagesWaiting(*tx_queue));
+
+		xdev_tx_buffer tx_buffer;
+		tx_buffer.usLen = snprintf((char*)tx_buffer.ucElement, sizeof(tx_buffer.ucElement), "rx_overflow_CANERROR\r>");
+		if (xQueueSend(*tx_queue, &tx_buffer, pdMS_TO_TICKS(2)) != pdTRUE) {
+			ESP_LOGE(TAG, "Failed to send overflow message (channel %d)", (int)rx_buffer->dev_channel);
+		}
+	}
+	else {
+		ESP_LOGE(TAG, "RX overflow (channel %d)", (int)rx_buffer->dev_channel);
+	}
+
+	return false;
 }
 
 // API (declared in types.h)
@@ -764,7 +798,11 @@ static char* ensurePrintable(char* str, const int maxLength)
 
 void app_main(void)
 {
-	ESP_ERROR_CHECK(settings_init());
+	const esp_err_t settings_status = settings_init();
+	if (settings_status != ESP_OK) {
+		// Defaults enable only wired access. Never erase provisioned data on boot.
+		ESP_LOGE(TAG, "NVS unavailable (%d), UART defaults only", settings_status);
+	}
 	ESP_ERROR_CHECK(esp_netif_init());
 	ESP_ERROR_CHECK(esp_event_loop_create_default());
 

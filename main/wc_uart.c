@@ -111,18 +111,18 @@ static void close_uart_usb(const uart_port_t uart_num)
 
 static void uart_send_wait(int size)
 {
-	static xdev_tx_buffer tx_buffer;
+	xdev_tx_buffer tx_buffer;
 	tx_buffer.usLen = snprintf((char*)tx_buffer.ucElement, sizeof(tx_buffer.ucElement), "WAIT_%d\r", size);
 	xQueueSend(*xuart_tx_queue, &tx_buffer, pdMS_TO_TICKS(1));
 }
 
 static void uart_rx_task(void *arg)
 {
-	static xdev_buffer io_buffer;
-	io_buffer.dev_channel = DEV_UART;
-	static uart_event_t event;
-
 	static const uart_port_t uart_num = UART_NUM_0;
+
+	xdev_buffer io_buffer;
+	uart_event_t event;
+
 	UartMode uart_mode = UART_USB;
 	size_t buffered_len = 0;
 	int received_bytes = 0;
@@ -142,9 +142,10 @@ static void uart_rx_task(void *arg)
 
 		if (xQueueReceive(uart0_queue, &event, pdMS_TO_TICKS(10)) == pdTRUE) {
 			if (event.type == UART_DATA) {
+				io_buffer.dev_channel = DEV_UART;
+
 				// Вычитываем всё, что успело накопиться в кольцевом буфере драйвера
 				uart_get_buffered_data_len(uart_num, &buffered_len);
-
 				while (buffered_len > 0) {
 					io_buffer.usLen = MIN(buffered_len, sizeof(io_buffer.ucElement));
 					io_buffer.usLen = uart_read_bytes(uart_num, io_buffer.ucElement, io_buffer.usLen, 0);
@@ -152,8 +153,8 @@ static void uart_rx_task(void *arg)
 						if (uart_mode == UART_GPS) {
 							xQueueSend(gps_rx_queue, &io_buffer, pdMS_TO_TICKS(10));
 						} else {
-							while (xQueueSend(*xuart_rx_queue, &io_buffer, pdMS_TO_TICKS(10)) != pdTRUE) {
-								uart_send_wait(WICAN_RX_QUEUE_SIZE);
+							if (!process_incoming_data(&io_buffer, 2, xuart_tx_queue)) {
+								break;
 							}
 							received_bytes += io_buffer.usLen;
 						}
@@ -173,7 +174,11 @@ static void uart_rx_task(void *arg)
 
 					uart_get_buffered_data_len(uart_num, &buffered_len);
 				}
-			} else if (event.type == UART_FIFO_OVF || event.type == UART_BUFFER_FULL) {
+			}
+			else if (event.type == UART_FIFO_OVF || event.type == UART_BUFFER_FULL) {
+				io_buffer.usLen = 0; // notify overflow
+				process_incoming_data(&io_buffer, 2, xuart_tx_queue);
+
 				// Сброс при переполнении, чтобы приём не завис
 				uart_flush_input(uart_num);
 				xQueueReset(uart0_queue);
@@ -194,11 +199,11 @@ static void uart_rx_task(void *arg)
 
 static void uart_tx_task(void *arg)
 {
+	static const uart_port_t uart_num = UART_NUM_0;
+
 	#define RX_BUFFER_SIZE (128*3)
 	static uint8_t ws_data[RX_BUFFER_SIZE];
-	static xdev_tx_buffer io_buffer;
-
-	static const uart_port_t uart_num = UART_NUM_0;
+	xdev_tx_buffer io_buffer;
 
 	while (true) {
 	 	if (xQueueReceive(*xuart_tx_queue, &io_buffer, portMAX_DELAY) == pdTRUE) {
@@ -229,12 +234,13 @@ static void uart_tx_task(void *arg)
 
 static void kline_task(void *arg)
 {
-	const static int KLINE_RX_BUFFER_SIZE = KWP_COMMAND_LENGHT + DEV_BUFFER_LENGTH;
+	static const uart_port_t uart_num = UART_NUM_1;
+
+	static const int KLINE_RX_BUFFER_SIZE = KWP_COMMAND_LENGHT + DEV_BUFFER_LENGTH;
 	char* ws_data = malloc(KLINE_RX_BUFFER_SIZE); // no need to clear since task runs forever
 	xdev_buffer io_buffer;
 	uart_event_t event;
 
-	static const uart_port_t uart_num = UART_NUM_1;
 	size_t buffered_len = 0;
 	int kline_baud = 0;
 	bool wait_mode = false;
