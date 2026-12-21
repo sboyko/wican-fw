@@ -34,6 +34,7 @@
 #include "comm_server.h"
 #include "config_server.h"
 #include "wican_settings.h"
+#include "wican_commands.h"
 #include "realdash.h"
 #include "slcan.h"
 #include "can.h"
@@ -49,7 +50,6 @@
 #include "esp_log_wican.h"
 #include "gps_common.h"
 #include "gps_nmea.h"
-#include "aes_gcm.h"
 
 #define TAG  __func__
 
@@ -283,6 +283,7 @@ static void host_rx_task(void *pvParameters)
 			if (!hasHostTxConnection()) { // no 'ping' for over 3s*2 (looks like AKM was terminated)
 				if (getHostTxQueue()) {
 					notify_connection_closed(DEV_NONE);
+					wican_commands_reset();
 					// esp_restart();
 				}
 
@@ -691,8 +692,6 @@ void notify_connection_closed(const dev_channel_t channel)
 	clear_perm_commands(true);
 	setHostTxQueue(NULL);
 	gpio_set_level(PRGEN_GPIO_NUM, 1); // PRGEN 'off'
-
-	aes_gcm_cleanup();
 }
 
 // API (declared in types.h)

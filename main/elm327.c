@@ -350,14 +350,11 @@ static esp_err_t elm327_send_can_cmd(const char* command)
 	// Initialize the data
 	memset(txframe.data, 0xAA, 8);
 	txframe.data_length_code = 8; // CAN frames always have a data length code of 8, this is different than the PCI byte (txframe.data[0])
-	txframe.self = 0;
-	txframe.rtr = 0;
 
 	const size_t arg_size = strlen(command);
 	int offset = 0;
 
 	if (arg_size == 21) { // normal Can Id
-		txframe.extd = 0;
 		txframe.identifier = elm327_parse_hex_str(command, 3);
 		offset += 3;
 	} else { // extended Can Id
@@ -832,6 +829,7 @@ static uint8_t elm327_should_receive(twai_message_t *rx_frame)
 	// }
 }
 
+/*
 static void elm327_send_flow_control_frame(twai_message_t *first_frame)
 {
 	twai_message_t txframe = {0};
@@ -881,8 +879,6 @@ static void elm327_send_flow_control_frame(twai_message_t *first_frame)
 	// Initialize the data
 	memset(txframe.data, 0xAA, 8);
 	txframe.data_length_code = 8; // CAN frames always have a data length code of 8
-	txframe.self = 0;
-	txframe.rtr = 0;
 
 	if (elm327_config.fc_mode == 0)
 	{
@@ -913,6 +909,7 @@ static void elm327_send_flow_control_frame(twai_message_t *first_frame)
 
 	can_tx_task(&txframe);
 }
+*/
 
 static TickType_t elapsedTimeMs(int64_t txtime)
 {
@@ -972,8 +969,6 @@ static void elm327_request_wait_answer(uint16_t req_expected_rsp, twai_message_t
 	// Initialize the data
 	memset(txframe.data, 0xAA, 8);
 	txframe.data_length_code = 8;  // CAN frames always have a data length code of 8
-	txframe.rtr = 0;
-	txframe.self = 0;
 
 	uint16_t req_expected_rsp = UINT16_MAX;
 
@@ -1067,10 +1062,10 @@ static void elm327_request_wait_answer(uint16_t req_expected_rsp, twai_message_t
 			{
 				// This is a first frame
 				// Send a flow control response so we can get the remaining frames
-				if(elm327_config.fc_enabled)
-				{
-					elm327_send_flow_control_frame(&rx_frame);
-					}
+				//if (elm327_config.fc_enabled) {
+				//	elm327_send_flow_control_frame(&rx_frame);
+				//}
+
 				// Length of the full data is:
 				//   ((0x0F & data[0]) << 8 | data[1])
 				//
@@ -1191,14 +1186,14 @@ static void elm327_request_wait_answer(uint16_t req_expected_rsp, twai_message_t
 				txframe->data[1] = BS_MAX;
 				txframe->data[2] = 0x00; // zero duration between two consecutive frames
 
-				rx_frame.data[3] = 0x01; // don't send nor wait for FC frames (Abit specific)
-				rx_frame.data[4] = ~rx_frame.data[3];
+				txframe->data[3] = 0x01; // don't send nor wait for FC frames (Abit specific)
+				txframe->data[4] = ~txframe->data[3];
 
 				if (can_tx_task(txframe) != ESP_OK) {
 					elm327_response(can_is_enabled() ? "CANERROR\r>" : "?\r>", 0, queue);
 					close_skip_mode();
 					break;
-		}
+				}
 			}
 		}
 		else

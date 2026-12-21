@@ -111,6 +111,9 @@ static const uint16_t CMD_OTA_FINISH = 32; // "OK" reply
 static const uint16_t CMD_DEBUG_MEMORY = 40; // in = debug_level(uint32_t); 'Dbg:..\r' lines and final "OK" reply
 static const uint16_t CMD_DEBUG_DUMP = 41; // in = debug_level(uint32_t); Core Dump (in ELF format) encoded as '<hexadecimal_encoding>\r' lines and final "OK" reply
 
+static uint16_t g_command_counter = 0;
+
+
 static int dispatchSetting(
 	const int command,
 	const uint8_t* const data,
@@ -304,8 +307,6 @@ void wican_commands_process(
 	bool (*send_to_host)(const char*, uint32_t, QueueHandle_t *q),
 	QueueHandle_t *q
 ) {
-	static uint16_t g_command_counter = 0;
-
 	if (!aes_gcm_init(cipherdata, cipherdata_len, isExport, response)) {
 		if (response[0] != 0) {
 			strcat(response, "CANERROR");
@@ -381,4 +382,10 @@ void wican_commands_process(
 	} else {
 		strcat(response, "CANERROR");
 	}
+}
+
+void wican_commands_reset()
+{
+	aes_gcm_cleanup();
+	g_command_counter = 0;
 }
