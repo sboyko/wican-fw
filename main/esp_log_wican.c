@@ -112,25 +112,31 @@ void wican_debug_core_dump(
 	const uint8_t *map_ptr;
 	esp_partition_mmap_handle_t map_handle;
 	const size_t elf_offset = addr - part->address; // usually exactly 20 bytes
+	bool procesed = false;
 	
 	if (esp_partition_mmap(part, elf_offset, size, ESP_PARTITION_MMAP_DATA, (const void **)&map_ptr, &map_handle) == ESP_OK) {
-		for (size_t offset = 0; offset < size; offset += CHUNK_SIZE) {
+		size_t offset = 0;
+		for (; offset < size; offset += CHUNK_SIZE) {
 			const size_t to_read = (size - offset > CHUNK_SIZE) ? CHUNK_SIZE : (size - offset);
 			for (size_t i = 0; i < to_read; i++) {
 				sprintf(chunk_out + i * 2, "%02X", map_ptr[offset + i]);
 			}
 
-			send_to_host(chunk_out, to_read * 2, q);
-			send_to_host("\r", 0, q);
+			chunk_out[to_read * 2] = '\r';
+			if (!send_to_host(chunk_out, to_read * 2 + 1, q)) {
+				break;
+			}
 		}
 
+		procesed = (offset >= size);
 		esp_partition_munmap(map_handle);
 	}
 
 	free(chunk_out);
 
-	// Deletes the dump so that it doesn't get processed again
-	esp_core_dump_image_erase();
+	if (procesed) {
+		esp_core_dump_image_erase(); // Deletes the dump so that it doesn't get processed again
+	}
 }
 
 void wican_debug_log_restart()
