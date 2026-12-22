@@ -654,7 +654,7 @@ static void ping_pong_task(void *pvParameters)
 
 					if (ble_need_restart()) {
 						ble_disable();
-						vTaskDelay(pdMS_TO_TICKS(5));
+						vTaskDelay(pdMS_TO_TICKS(10));
 						ble_enable();
 					}
 
@@ -694,7 +694,7 @@ static void ping_pong_task(void *pvParameters)
 					if ((wic_hsi & WIC_HSI_BLE) == WIC_HSI_BLE) {
 						if (ble_need_restart()) {
 							ble_disable();
-							vTaskDelay(pdMS_TO_TICKS(5));
+							vTaskDelay(pdMS_TO_TICKS(10));
 						}
 						ble_enable();
 					}

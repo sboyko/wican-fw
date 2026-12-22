@@ -638,6 +638,7 @@ static void gap_event_handler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param
         if (!ble_connected()) break;
         if (param->pkt_data_length_cmpl.status != ESP_BT_STATUS_SUCCESS) {
             ESP_LOGE(TAG, "DLE status=%d", param->pkt_data_length_cmpl.status);
+			atomic_store(&reinit_scheduled, true);
             break;
         }
         unsigned tx = param->pkt_data_length_cmpl.params.tx_len;
@@ -790,7 +791,7 @@ static void gatts_profile_event_handler(esp_gatts_cb_event_t event,
 				while (offset < param->write.len) {
 					rx_buffer.usLen = MIN(param->write.len - offset, sizeof(rx_buffer.ucElement));
 					memcpy(rx_buffer.ucElement, param->write.value + offset, rx_buffer.usLen);
-					if (!process_incoming_data(&rx_buffer, 2, xBle_TX_Queue)) {
+					if (!process_incoming_data(&rx_buffer, 5, xBle_TX_Queue)) {
 						atomic_store(&reinit_scheduled, true);
 						break;
 					}
@@ -1004,10 +1005,17 @@ static void ble_disconnect()
 		const esp_err_t ret = esp_ble_gap_disconnect(conn_params.bda);
 		if (ret == ESP_OK) {
 			ESP_LOGI(TAG, "esp_ble_gap_disconnect() done");
+
+			const int64_t deadline = esp_timer_get_time() + 500*1000; // 500ms
+			while (ble_connected() && esp_timer_get_time() >= deadline) {
+				vTaskDelay(pdMS_TO_TICKS(5));
+			}
 		} else {
 			ESP_LOGW(TAG, "esp_ble_gap_disconnect() failed: %s", esp_err_to_name(ret));
 		}
 	}
+
+	vTaskDelay(pdMS_TO_TICKS(10));
 }
 
 
@@ -1278,7 +1286,6 @@ void ble_disable()
 
 	ble_disconnect();
 
-	vTaskDelay(pdMS_TO_TICKS(30));
 	xEventGroupClearBits(s_ble_event_group, BLE_CONNECTED_BIT | BLE_CONGEST_BIT);
 
 	esp_err_t ret = esp_bluedroid_disable();
