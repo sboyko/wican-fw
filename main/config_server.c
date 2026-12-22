@@ -1376,6 +1376,7 @@ static httpd_handle_t config_httpd_start()
 static void ws_tx_task(void *pvParameters)
 {
 	char *ws_data = pvParameters;
+	uint32_t failed_session = 0;
 
 	xdev_tx_buffer tx_buffer;
 	httpd_ws_frame_t ws_pkt = {
@@ -1389,7 +1390,7 @@ static void ws_tx_task(void *pvParameters)
 		}
 
 		const uint32_t session = ws_session;
-		if (wifi_network_is_connected() && session) {
+		if (session && session != failed_session && wifi_network_is_connected()) {
 
 			const int64_t deadline = esp_timer_get_time() + 4500;
 
@@ -1417,7 +1418,12 @@ static void ws_tx_task(void *pvParameters)
 			const int64_t t0 = esp_timer_get_time();
 
 			const int sentBytes = esp_websocket_client_send_queued(ws_client, session, ws_data, offset, pdMS_TO_TICKS(2000));
-			
+			if (sentBytes != offset) {
+				// The client handles safe retries and requests disconnect on failure.
+				// Suppress further sends until a new connection ID is published.
+				failed_session = session;
+			}
+
 			const int64_t dt = esp_timer_get_time() - t0;
 			if (dt > 50000 || sentBytes != offset) {
 				ESP_LOGW(TAG,
