@@ -606,7 +606,9 @@ static void ping_pong_task(void *pvParameters)
 	bool isFlareNotFade = true;
 
 	TickType_t prevWakeup = 0;
+	int64_t ble_resume_at_us = 0;
 	dev_channel_t event = DEV_NONE;
+	const int64_t BLE_RESUME_AFTER_TCP_MS = 3000;
 
 	while(true)
 	{
@@ -633,8 +635,16 @@ static void ping_pong_task(void *pvParameters)
 			}
 		}
 
+		const dev_channel_t previous = event;
+		const uint32_t wic_hsi = settings_get_int(CFG_WIC_HSI);
+
 		if (xQueueReceive(eventTx_Queue, &event, 0) == pdTRUE) {
-			const uint32_t wic_hsi = settings_get_int(CFG_WIC_HSI);
+			if (event != DEV_NONE || !(wic_hsi & WIC_HSI_BLE)) {
+				ble_resume_at_us = 0;
+			}
+			else if (previous == DEV_WIFI) {
+				ble_resume_at_us = esp_timer_get_time() + BLE_RESUME_AFTER_TCP_MS * 1000LL;
+			}
 
 			switch (event) {
 				case DEV_UART: {
@@ -697,7 +707,7 @@ static void ping_pong_task(void *pvParameters)
 						}
 					}
 
-					if ((wic_hsi & WIC_HSI_BLE) == WIC_HSI_BLE) {
+					if ((wic_hsi & WIC_HSI_BLE) && !ble_resume_at_us) {
 						if (ble_need_restart()) {
 							ble_disable();
 							vTaskDelay(pdMS_TO_TICKS(10));
@@ -719,6 +729,17 @@ static void ping_pong_task(void *pvParameters)
 
 					break;
 				}
+			}
+		}
+		else if (ble_resume_at_us && esp_timer_get_time() >= ble_resume_at_us) {
+			// A queued channel change takes priority. Check the live route as well.
+			ble_resume_at_us = 0;
+			if ((wic_hsi & WIC_HSI_BLE) && !getHostTxQueue()) {
+				if (ble_need_restart()) {
+					ble_disable();
+					vTaskDelay(pdMS_TO_TICKS(10));
+				}
+				ble_enable();
 			}
 		}
 	}

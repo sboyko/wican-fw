@@ -1280,7 +1280,10 @@ void ble_init(QueueHandle_t *xTXp_Queue, QueueHandle_t *xRXp_Queue, uint32_t pas
 
 void ble_disable()
 {
-	atomic_store(&ble_stopping, true);
+	// A TCP reconnect can arrive before the deferred BLE restart.
+	if (atomic_exchange(&ble_stopping, true)) {
+		return;
+	}
 
 	ESP_LOGW(TAG, "disable ble");
 
