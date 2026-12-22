@@ -166,9 +166,11 @@ static int dispatchSetting(
 		}
 		const char* setting_value = nul + 1;
 
-		if (settings_set_by_name(setting_name, setting_value) != ESP_OK) {
+		esp_err_t ret = settings_set_by_name(setting_name, setting_value);
+		if (ret != ESP_OK) {
 			strcat(response, "failed_set_");
 			strcat(response, setting_name);
+			//wican_log_error(response + strlen(response), ret, ERR_ESP_TYPE);
 			return ESP_FAIL;
 		}
 		break; // OK

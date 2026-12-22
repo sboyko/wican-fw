@@ -1007,7 +1007,7 @@ static void ble_disconnect()
 			ESP_LOGI(TAG, "esp_ble_gap_disconnect() done");
 
 			const int64_t deadline = esp_timer_get_time() + 500*1000; // 500ms
-			while (ble_connected() && esp_timer_get_time() >= deadline) {
+			while (ble_connected() && esp_timer_get_time() < deadline) {
 				vTaskDelay(pdMS_TO_TICKS(5));
 			}
 		} else {
