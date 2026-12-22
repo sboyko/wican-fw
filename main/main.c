@@ -551,6 +551,7 @@ $PMTK314,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0\
 
 // Используем аппаратный ШИМ (LEDC) в ESP32-C3
 #define TOTAL_STEPS    (75)
+#define BLE_RESUME_AFTER_TCP_MS 8000
 #define STEP_DELAY_MS  (20) // so ANIMATION_TIME_MS is 75*20 = 1500 ms
 
 // Функция расчета ШИМ на основе кубического полинома (CIE 1931)
@@ -606,6 +607,7 @@ static void ping_pong_task(void *pvParameters)
 	bool isFlareNotFade = true;
 
 	TickType_t prevWakeup = 0;
+	int64_t ble_resume_at_us = 0;
 	dev_channel_t event = DEV_NONE;
 
 	while(true)
@@ -633,8 +635,15 @@ static void ping_pong_task(void *pvParameters)
 			}
 		}
 
+		const dev_channel_t previous = event;
 		if (xQueueReceive(eventTx_Queue, &event, 0) == pdTRUE) {
 			const uint32_t wic_hsi = settings_get_int(CFG_WIC_HSI);
+			if (event != DEV_NONE || !(wic_hsi & WIC_HSI_BLE)) {
+				ble_resume_at_us = 0;
+			} else if (previous == DEV_WIFI && !settings_get_int(CFG_WIFI_AP_PROTO)) {
+				// DEV_WIFI also covers UDP. Only TCP reconnects get a grace period.
+				ble_resume_at_us = esp_timer_get_time() + BLE_RESUME_AFTER_TCP_MS * 1000LL;
+			}
 
 			switch (event) {
 				case DEV_UART: {
@@ -697,7 +706,7 @@ static void ping_pong_task(void *pvParameters)
 						}
 					}
 
-					if ((wic_hsi & WIC_HSI_BLE) == WIC_HSI_BLE) {
+					if ((wic_hsi & WIC_HSI_BLE) && !ble_resume_at_us) {
 						if (ble_need_restart()) {
 							ble_disable();
 							vTaskDelay(pdMS_TO_TICKS(10));
@@ -719,6 +728,12 @@ static void ping_pong_task(void *pvParameters)
 
 					break;
 				}
+			}
+		} else if (ble_resume_at_us && esp_timer_get_time() >= ble_resume_at_us) {
+			// A queued channel change takes priority. Check the live route as well.
+			ble_resume_at_us = 0;
+			if ((settings_get_int(CFG_WIC_HSI) & WIC_HSI_BLE) && !getHostTxQueue()) {
+				ble_enable();
 			}
 		}
 	}
