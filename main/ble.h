@@ -24,5 +24,6 @@ void ble_init(QueueHandle_t *xTXp_Queue, QueueHandle_t *xRXp_Queue, uint32_t pas
 void ble_disable();
 void ble_enable();
 bool ble_need_restart();
+bool ble_connected();
 
 void ble_protocol_info(char* info, const size_t max_size);

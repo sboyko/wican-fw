@@ -597,12 +597,12 @@ CLEAN_UP:
     vTaskDelete(NULL);
 }
 
-int8_t tcp_port_open()
+bool tcp_port_open()
 {
 	if (xSocketEventGroup != NULL) {
 		return (xEventGroupGetBits(xSocketEventGroup) & PORT_OPEN_BIT) == PORT_OPEN_BIT;
 	}
-	return 0;
+	return false;
 }
 
 TaskHandle_t xserver_handle = NULL;

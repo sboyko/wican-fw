@@ -457,7 +457,7 @@ static void __attribute__((unused)) remove_all_bonded_devices(void)
     free(dev_list);
 }
 
-static bool ble_connected()
+bool ble_connected()
 {
 	if (s_ble_event_group != NULL) {
 		return (xEventGroupGetBits(s_ble_event_group) & BLE_CONNECTED_BIT) == BLE_CONNECTED_BIT;

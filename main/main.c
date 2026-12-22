@@ -349,13 +349,19 @@ static void host_rx_task(void *pvParameters)
 
 		QueueHandle_t* queue = NULL;
 		if(rx_buffer.dev_channel == DEV_WIFI) {
-			queue = &xMsg_Tx_Queue;
+			if (tcp_port_open()) {
+				queue = &xMsg_Tx_Queue;
+			}
 		} else if(rx_buffer.dev_channel == DEV_BLE) {
-			queue = &xmsg_ble_tx_queue;
+			if (ble_connected()) {
+				queue = &xmsg_ble_tx_queue;
+			}
 		} else if(rx_buffer.dev_channel == DEV_UART) {
 			queue = &xmsg_uart_tx_queue;
 		} else { // if(rx_buffer.dev_channel == DEV_WIFI_WS) {
-			queue = &xmsg_ws_tx_queue;
+			if (config_server_get_ws_status() == 1) {
+				queue = &xmsg_ws_tx_queue;
+			}
 		}
 
 		if (!setHostTxQueue(queue)) {
@@ -698,6 +704,18 @@ static void ping_pong_task(void *pvParameters)
 						}
 						ble_enable();
 					}
+
+					#if ESP_LOG_MAIN != 0
+					{
+						multi_heap_info_t info = {0};
+						heap_caps_get_info(&info, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT); // internal RAM, memory capable to store data or to create new task
+
+						ESP_LOGW(TAG, "DEV_NONE, Memory:alloc=%zu|free=%zu|largest=%zu|min=%zu|bl_alloc=%zu|bl_free=%zu",
+							info.total_allocated_bytes, info.total_free_bytes, info.largest_free_block, info.minimum_free_bytes,
+							info.allocated_blocks, info.free_blocks
+						);
+					}
+					#endif
 
 					break;
 				}
