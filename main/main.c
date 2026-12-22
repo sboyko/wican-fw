@@ -899,7 +899,7 @@ void app_main(void)
 	gpio_set_level(PRGEN_GPIO_NUM, 1); // PRGEN 'off'
 
 	tx_lock = xSemaphoreCreateMutexStatic(&tx_lock_storage);
-	xMsg_Rx_Queue = xQueueCreate(WICAN_RX_QUEUE_SIZE, sizeof( xdev_buffer) ); // common RX queue
+	xMsg_Rx_Queue = xQueueCreate(WICAN_RX_QUEUE_SIZE + 10, sizeof( xdev_buffer) ); // common RX queue
 
 	const esp_partition_t *running = esp_ota_get_running_partition();
 	esp_ota_img_states_t ota_state;

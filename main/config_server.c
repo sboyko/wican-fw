@@ -588,7 +588,7 @@ static esp_err_t ws_handler(httpd_req_t *req)
         return ret;
     }
     rx_buffer.usLen = ws_pkt.len;
-	if (!process_incoming_data(&rx_buffer, 2, xTX_Queue)) {
+	if (!process_incoming_data(&rx_buffer, 50, xTX_Queue)) {
         return ESP_ERR_TIMEOUT;
     }
     return ESP_OK;
@@ -1740,7 +1740,7 @@ static void websocket_event_handler(void *handler_args, esp_event_base_t base, i
 		while (!discard_message && offset < data->data_len) {
 			rx_buffer.usLen = MIN(data->data_len - offset, sizeof(rx_buffer.ucElement));
 			memcpy(rx_buffer.ucElement, data->data_ptr + offset, rx_buffer.usLen);
-			if (!process_incoming_data(&rx_buffer, 2, xTX_Queue)) {
+			if (!process_incoming_data(&rx_buffer, 50, xTX_Queue)) {
 				discard_message = true;
 				break;
 			}
@@ -1765,8 +1765,6 @@ static const size_t WS_ADDRESS_SIZE = 256;
 
 static void ws_server_task_reset(struct ws_server_context* context)
 {
-	static const TickType_t WEBSOCKET_RECONNECT_TIMEOUT = pdMS_TO_TICKS(5*1000);
-
 	if (context->ws_addr) {
 		mbedtls_platform_zeroize(context->ws_addr, WS_ADDRESS_SIZE);
 		free(context->ws_addr);
@@ -1787,7 +1785,7 @@ static void ws_server_task_reset(struct ws_server_context* context)
 		context->client = NULL;
 	}
 
-	vTaskDelay(WEBSOCKET_RECONNECT_TIMEOUT);
+	vTaskDelay(pdMS_TO_TICKS(100));
 }
 
 static void ws_server_task(void *pvParameters)
@@ -1838,7 +1836,7 @@ wait_wifi_station:
 	ws_session = 0;
 	ws_connected = false;
 
-	ESP_LOGI(TAG, "WebSocket connecting to %s...", context.websocket_cfg->uri);
+	ESP_LOGW(TAG, "WebSocket connecting to %s...", context.websocket_cfg->uri);
 
 	context.client = esp_websocket_client_init(context.websocket_cfg);
 	if (context.client == NULL) {
