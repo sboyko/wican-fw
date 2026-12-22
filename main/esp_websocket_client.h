@@ -58,6 +58,7 @@ typedef struct {
     int payload_len;                        /*!< Total payload length, payloads exceeding buffer will be posted through multiple events */
     uint32_t connection_id;                 /*!< Unique per successful handshake */
     int payload_offset;                     /*!< Actual offset for the data associated with this event */
+    bool message_end;                       /*!< Last payload chunk of the final data frame */
 } esp_websocket_event_data_t;
 
 /**

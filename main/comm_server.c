@@ -35,13 +35,43 @@
 #define PORT_OPEN_BIT			BIT1
 
 static uint32_t server_port = 0;
-static volatile int sock = -1;
+static atomic_int active_sock = -1;
+static atomic_uint tcp_users;
 static atomic_uint tcp_session_id = 0;
 int listen_sock;
 static EventGroupHandle_t xSocketEventGroup;
 static QueueHandle_t *xTX_Queue, *xRX_Queue;
 
 static uint8_t udp_enable = 0;
+
+// The server cannot reuse a descriptor until both workers release it.
+// Increment before loading active_sock so withdrawal cannot miss a user.
+static int tcp_acquire(void)
+{
+	atomic_fetch_add(&tcp_users, 1);
+	const int fd = atomic_load(&active_sock);
+	if (fd < 0) {
+		atomic_fetch_sub(&tcp_users, 1);
+		// Let a lower-priority worker finish clearing PORT_OPEN_BIT.
+		vTaskDelay(1);
+	}
+	return fd;
+}
+
+static void tcp_release(void)
+{
+	atomic_fetch_sub(&tcp_users, 1);
+}
+
+// Called only while holding a reference. Only the first error signals close.
+static void tcp_request_close(int fd)
+{
+	if (atomic_compare_exchange_strong(&active_sock, &fd, -1)) {
+		atomic_fetch_add(&tcp_session_id, 1);
+		xEventGroupClearBits(xSocketEventGroup, PORT_OPEN_BIT);
+		xEventGroupSetBits(xSocketEventGroup, PORT_CLOSED_BIT);
+	}
+}
 
 static void tcp_rx_task(void *pvParameters)
 {
@@ -64,48 +94,36 @@ wait_skt_rx:
 					  portMAX_DELAY );/* Wait a maximum of 100ms for either bit to be set. */
 	while(1)
 	{
-		const int current_sock = sock;
-		const unsigned current_session = atomic_load(&tcp_session_id);
+		const int current_sock = tcp_acquire();
 		if (current_sock < 0) {
 			goto wait_skt_rx;
 		}
-
+		const unsigned current_session = atomic_load(&tcp_session_id);
 		const int len = recv(current_sock, ws_data, RX_BUF_SIZE, 0);
-
-		if (current_session != atomic_load(&tcp_session_id)) {
+		const int read_errno = errno;
+		if (len < 0 && read_errno == EINTR) {
+			tcp_release();
+			continue;
+		}
+		if (len <= 0) {
+			tcp_request_close(current_sock);
+			tcp_release();
+			ESP_LOGW(TAG, "TCP RX closed: len=%d errno=%d", len, len < 0 ? read_errno : 0);
 			goto wait_skt_rx;
 		}
+		tcp_release();
 
-		if (len < 0) {
-			if (errno == EINTR) {
-				continue; // Interrupted by a signal, repeating
+		rx_buffer.dev_channel = DEV_WIFI;
+		int offset = 0;
+		while (offset < len && atomic_load(&active_sock) == current_sock &&
+				current_session == atomic_load(&tcp_session_id)) {
+			rx_buffer.usLen = MIN(len - offset, sizeof(rx_buffer.ucElement));
+			memcpy(rx_buffer.ucElement, ws_data + offset, rx_buffer.usLen);
+			if (!process_incoming_data(&rx_buffer, portMAX_DELAY, xTX_Queue)) {
+				break;
 			}
-			xEventGroupSetBits( xSocketEventGroup, PORT_CLOSED_BIT );
-			xEventGroupClearBits( xSocketEventGroup, PORT_OPEN_BIT );
-			ESP_LOGE(TAG, "Error occurred during receiving: errno %d", errno);
-			goto wait_skt_rx;
-
+			offset += rx_buffer.usLen;
 		}
-		else if (len == 0) {
-			xEventGroupSetBits( xSocketEventGroup, PORT_CLOSED_BIT );
-			xEventGroupClearBits( xSocketEventGroup, PORT_OPEN_BIT );
-			ESP_LOGW(TAG, "Connection closed");
-			goto wait_skt_rx;
-		}
-		else {
-			rx_buffer.dev_channel = DEV_WIFI;
-
-			int offset = 0;
-			while (offset < len) {
-				rx_buffer.usLen = MIN(len - offset, sizeof(rx_buffer.ucElement));
-				memcpy(rx_buffer.ucElement, ws_data + offset, rx_buffer.usLen);
-				if (!process_incoming_data(&rx_buffer, portMAX_DELAY, xTX_Queue)) {
-					break;
-				}
-				offset += rx_buffer.usLen;
-			}
-		}
-
 	}
 }
 
@@ -131,7 +149,16 @@ wait_skt_tx:
 	ESP_LOGI(TAG, "Socket connected...");
 	while(1)
 	{
-		if (xQueueReceive(*xTX_Queue, &tx_buffer, portMAX_DELAY) != pdTRUE) {
+		// Never hold a reference across the unbounded wait for the first item.
+		if (xQueuePeek(*xTX_Queue, &tx_buffer, portMAX_DELAY) != pdTRUE) {
+			continue;
+		}
+		const int current_sock = tcp_acquire();
+		if (current_sock < 0) {
+			goto wait_skt_tx;
+		}
+		if (xQueueReceive(*xTX_Queue, &tx_buffer, 0) != pdTRUE) {
+			tcp_release();
 			continue;
 		}
 
@@ -158,17 +185,11 @@ wait_skt_tx:
 			}
 		}
 
-		const int current_sock = sock;
-		const unsigned current_session = atomic_load(&tcp_session_id);
-		if (current_sock < 0) {
-			goto wait_skt_tx;
-		}
-
 		int timeoutRetries = 2;
 		int nomemRetries = 10;
 
 		int to_write = offset;
-		while (to_write > 0)
+		while (to_write > 0 && atomic_load(&active_sock) == current_sock)
 		{
 			const int64_t t0 = esp_timer_get_time();
 
@@ -211,19 +232,16 @@ wait_skt_tx:
 					ESP_LOGE(TAG, "Error occurred during sending: errno %d", send_errno);
 				}
 
-				xEventGroupSetBits( xSocketEventGroup, PORT_CLOSED_BIT );
-				xEventGroupClearBits( xSocketEventGroup, PORT_OPEN_BIT );
-				goto wait_skt_tx;
-			}
-			else if (written == 0) {
+				tcp_request_close(current_sock);
 				break;
 			}
-
-			if (current_session != atomic_load(&tcp_session_id)) {
+			if (written == 0) {
+				tcp_request_close(current_sock);
 				break;
 			}
 			to_write -= written;
 		}
+		tcp_release();
 	}
 }
 
@@ -371,6 +389,7 @@ static void tcp_server_task(void *pvParameters)
 		if(!udp_enable)
 		{
 			ESP_LOGI(TAG, "Socket listening");
+			int sock;
 accept_socket:
 			sock = accept(listen_sock, (struct sockaddr *)&source_addr, &addr_len);
 			if (sock < 0)
@@ -421,6 +440,7 @@ accept_socket:
 			}
 			ESP_LOGI(TAG, "Socket accepted ip address: %s", addr_str);
 
+			atomic_store(&active_sock, sock);
 			xEventGroupSetBits( xSocketEventGroup, PORT_OPEN_BIT );
 			xEventGroupWaitBits(
 					  xSocketEventGroup,   /* The event group being tested. */
@@ -432,10 +452,6 @@ accept_socket:
 			ESP_LOGW(TAG, "Socket disconnected...");
 
 			const int current_sock = sock;
-			sock = -1;
-    	    atomic_fetch_add(&tcp_session_id, 1);
-			vTaskDelay(pdMS_TO_TICKS(3));
-
 			struct linger linger_cfg = {
 				.l_onoff = 1,
 				.l_linger = 0
@@ -444,7 +460,11 @@ accept_socket:
 				ESP_LOGE(TAG, "SO_LINGER fails: %d", errno);
 			}
 
+			// Wake a blocked recv/send, then wait for the last reference.
 			shutdown(current_sock, SHUT_RDWR);
+			while (atomic_load(&tcp_users) != 0) {
+				vTaskDelay(1);
+			}
 			close(current_sock);
 
 			notify_connection_closed(DEV_WIFI);
