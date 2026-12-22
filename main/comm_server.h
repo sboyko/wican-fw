@@ -22,3 +22,6 @@
 
 int8_t tcp_server_init(uint32_t port, QueueHandle_t *xTXp_Queue, QueueHandle_t *xRXp_Queue, uint8_t udp_en);
 int8_t tcp_port_open();
+
+// Request teardown only for the TCP peer associated with this SoftAP station.
+void tcp_ap_station_disconnected(const uint8_t mac[6]);

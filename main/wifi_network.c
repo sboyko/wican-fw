@@ -27,6 +27,7 @@
 
 #include "esp_log_wican.h"
 #include "config_server.h"
+#include "comm_server.h"
 #include "wican_settings.h"
 #include "types.h"
 
@@ -77,6 +78,9 @@ static void wifi_network_event_handler(void* arg, esp_event_base_t event_base,
         xEventGroupSetBits(s_wifi_event_group, WIFI_CONNECTED_BIT | WIFI_CONNECT_IDLE_BIT);
     }
 
+    if (event_base != WIFI_EVENT) {
+        return;
+    }
     if (event_id == WIFI_EVENT_AP_STACONNECTED)
     {
         ESP_LOGI(TAG, "WIFI_EVENT_AP_STACONNECTED, station "MACSTR" join, AID=%d",
@@ -84,8 +88,10 @@ static void wifi_network_event_handler(void* arg, esp_event_base_t event_base,
     }
     else if (event_id == WIFI_EVENT_AP_STADISCONNECTED)
     {
+        const wifi_event_ap_stadisconnected_t *event = event_data;
+        tcp_ap_station_disconnected(event->mac);
         ESP_LOGI(TAG, "WIFI_EVENT_AP_STADISCONNECTED, station "MACSTR" leave, AID=%d",
-                 MAC2STR(((wifi_event_ap_stadisconnected_t*) event_data)->mac), ((wifi_event_ap_stadisconnected_t*) event_data)->aid);
+                 MAC2STR(event->mac), event->aid);
     }
     else if(event_id == WIFI_EVENT_AP_START)
     {

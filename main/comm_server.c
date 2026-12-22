@@ -22,6 +22,10 @@
 #include <driver/gpio.h>
 #include <lwip/sockets.h>
 #include <esp_timer.h>
+#include <esp_netif.h>
+#include <esp_wifi.h>
+#include <esp_wifi_ap_get_sta_list.h>
+#include <string.h>
 
 #include <stdatomic.h>
 
@@ -38,6 +42,9 @@ static uint32_t server_port = 0;
 static atomic_int active_sock = -1;
 static atomic_uint tcp_users;
 static atomic_uint tcp_session_id = 0;
+// Written before publishing active_sock and immutable until tcp_users drains.
+static uint8_t tcp_peer_mac[6];
+static bool tcp_peer_is_ap_sta;
 int listen_sock;
 static EventGroupHandle_t xSocketEventGroup;
 static QueueHandle_t *xTX_Queue, *xRX_Queue;
@@ -46,12 +53,20 @@ static uint8_t udp_enable = 0;
 
 // The server cannot reuse a descriptor until both workers release it.
 // Increment before loading active_sock so withdrawal cannot miss a user.
-static int tcp_acquire(void)
+static int tcp_try_acquire(void)
 {
 	atomic_fetch_add(&tcp_users, 1);
 	const int fd = atomic_load(&active_sock);
 	if (fd < 0) {
 		atomic_fetch_sub(&tcp_users, 1);
+	}
+	return fd;
+}
+
+static int tcp_acquire(void)
+{
+	const int fd = tcp_try_acquire();
+	if (fd < 0) {
 		// Let a lower-priority worker finish clearing PORT_OPEN_BIT.
 		vTaskDelay(1);
 	}
@@ -71,6 +86,52 @@ static void tcp_request_close(int fd)
 		xEventGroupClearBits(xSocketEventGroup, PORT_OPEN_BIT);
 		xEventGroupSetBits(xSocketEventGroup, PORT_CLOSED_BIT);
 	}
+}
+
+// Resolve once at accept time, while the station is still in the AP list.
+// Check the local endpoint too: the listener also accepts connections via STA.
+static bool tcp_find_ap_peer(int fd, const struct sockaddr_storage *peer)
+{
+	struct sockaddr_in local;
+	socklen_t len = sizeof(local);
+	esp_netif_ip_info_t ap_ip;
+	esp_netif_t *ap = esp_netif_get_handle_from_ifkey("WIFI_AP_DEF");
+	if (!ap || peer->ss_family != AF_INET ||
+			getsockname(fd, (struct sockaddr *)&local, &len) != 0 ||
+			esp_netif_get_ip_info(ap, &ap_ip) != ESP_OK ||
+			local.sin_addr.s_addr != ap_ip.ip.addr) {
+		return false;
+	}
+
+	wifi_sta_list_t stations;
+	wifi_sta_mac_ip_list_t clients;
+	if (esp_wifi_ap_get_sta_list(&stations) != ESP_OK ||
+			esp_wifi_ap_get_sta_list_with_ip(&stations, &clients) != ESP_OK) {
+		return false;
+	}
+
+	const uint32_t ip = ((const struct sockaddr_in *)peer)->sin_addr.s_addr;
+	for (int i = 0; i < clients.num; ++i) {
+		if (clients.sta[i].ip.addr == ip) {
+			memcpy(tcp_peer_mac, clients.sta[i].mac, sizeof(tcp_peer_mac));
+			return true;
+		}
+	}
+	return false;
+}
+
+void tcp_ap_station_disconnected(const uint8_t mac[6])
+{
+	// Pin the session through the comparison and close request. No socket
+	// operations or delays in the Wi-Fi event loop.
+	const int fd = tcp_try_acquire();
+	if (fd < 0) {
+		return;
+	}
+	if (tcp_peer_is_ap_sta && memcmp(mac, tcp_peer_mac, sizeof(tcp_peer_mac)) == 0) {
+		tcp_request_close(fd);
+	}
+	tcp_release();
 }
 
 static void tcp_rx_task(void *pvParameters)
@@ -440,6 +501,7 @@ accept_socket:
 			}
 			ESP_LOGI(TAG, "Socket accepted ip address: %s", addr_str);
 
+			tcp_peer_is_ap_sta = tcp_find_ap_peer(sock, &source_addr);
 			atomic_store(&active_sock, sock);
 			xEventGroupSetBits( xSocketEventGroup, PORT_OPEN_BIT );
 			xEventGroupWaitBits(
