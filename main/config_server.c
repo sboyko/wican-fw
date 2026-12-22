@@ -1671,11 +1671,16 @@ static bool ws_server_authenticate(esp_websocket_client_handle_t client, const c
 
 static void websocket_event_handler(void *handler_args, esp_event_base_t base, int32_t event_id, void *event_data)
 {
-	xdev_buffer rx_buffer;
+	// Single cloud client. Only the timestamp challenge needs reassembly.
+	static char challenge[31]; // ws_server_authenticate reads at most 31 bytes
+	static size_t challenge_len;
+	static bool discard_message;
 
     esp_websocket_event_data_t *data = (esp_websocket_event_data_t *)event_data;
     switch (event_id) {
     case WEBSOCKET_EVENT_CONNECTED:
+        challenge_len = 0;
+        discard_message = false;
         ESP_LOGW(TAG, "WEBSOCKET_EVENT_CONNECTED");
         ws_session = 0;
         ws_connected = true;
@@ -1706,31 +1711,44 @@ static void websocket_event_handler(void *handler_args, esp_event_base_t base, i
         ESP_LOGI(TAG, "Received=%.*s", data->data_len, (char *)data->data_ptr);
         //ESP_LOGI(TAG, "Total payload length=%d, data_len=%d, current payload offset=%d\r\n", data->payload_len, data->data_len, data->payload_offset);
 
-		if (data->op_code == WS_TRANSPORT_OPCODES_TEXT || data->op_code == WS_TRANSPORT_OPCODES_BINARY) {
-			if (!ws_session) {
-				assert(data->data_len == data->payload_len);
-
-				if (ws_server_authenticate(data->client, data->data_ptr, data->data_len)) {
+		if (data->op_code != WS_TRANSPORT_OPCODES_TEXT &&
+				data->op_code != WS_TRANSPORT_OPCODES_BINARY &&
+				data->op_code != WS_TRANSPORT_OPCODES_CONT) {
+			break;
+		}
+		if (!ws_session) {
+			const size_t n = MIN((size_t)data->data_len, sizeof(challenge) - challenge_len);
+			if (n) {
+				memcpy(challenge + challenge_len, data->data_ptr, n);
+				challenge_len += n;
+			}
+			if (data->message_end) {
+				if (ws_server_authenticate(data->client, challenge, challenge_len)) {
 					ws_session = data->connection_id;
 				}
+				challenge_len = 0;
 			}
-			else if (wifi_network_is_connected()) {
-				const int totalLength = data->data_len;
-
-				rx_buffer.dev_channel = DEV_WIFI_WS;
-
-				int offset = 0;
-				while (offset < totalLength) {
-					rx_buffer.usLen = MIN(totalLength - offset, sizeof(rx_buffer.ucElement));
-					memcpy(rx_buffer.ucElement, data->data_ptr + offset, rx_buffer.usLen);
-					if (!process_incoming_data(&rx_buffer, 2, xTX_Queue)) {
-						break;
-					}
-					offset += rx_buffer.usLen;
-				}
-			}
+			break;
 		}
 
+		// Stream data to the existing parser without allocating a message buffer.
+		if (!wifi_network_is_connected() || ws_session != data->connection_id) {
+			discard_message = true;
+		}
+		xdev_buffer rx_buffer = { .dev_channel = DEV_WIFI_WS };
+		int offset = 0;
+		while (!discard_message && offset < data->data_len) {
+			rx_buffer.usLen = MIN(data->data_len - offset, sizeof(rx_buffer.ucElement));
+			memcpy(rx_buffer.ucElement, data->data_ptr + offset, rx_buffer.usLen);
+			if (!process_incoming_data(&rx_buffer, 2, xTX_Queue)) {
+				discard_message = true;
+				break;
+			}
+			offset += rx_buffer.usLen;
+		}
+		if (data->message_end) {
+			discard_message = false;
+		}
         break;
     case WEBSOCKET_EVENT_ERROR:
         ESP_LOGE(TAG, "WEBSOCKET_EVENT_ERROR");

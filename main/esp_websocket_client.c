@@ -130,6 +130,8 @@ struct esp_websocket_client {
     char                        *tx_buffer;
     int                         buffer_size;
     ws_transport_opcodes_t      last_opcode;
+    bool                        fragmented;
+    bool                        message_end;
     int                         payload_len;
     int                         payload_offset;
     esp_transport_keep_alive_t  keep_alive_cfg;
@@ -176,6 +178,7 @@ static esp_err_t esp_websocket_client_dispatch_event(esp_websocket_client_handle
     event_data.op_code = client->last_opcode;
     event_data.payload_len = client->payload_len;
     event_data.payload_offset = client->payload_offset;
+    event_data.message_end = event == WEBSOCKET_EVENT_DATA && client->message_end;
 
     if ((err = esp_event_post_to(client->event_handle,
                                  WEBSOCKET_EVENTS, event,
@@ -756,9 +759,33 @@ static esp_err_t esp_websocket_client_recv(esp_websocket_client_handle_t client)
             return ESP_OK;
         }
 
+        // payload_offset counts reads within one frame. FIN ends a message
+        // only after its last read. Interleaved control frames leave it intact.
+        const ws_transport_opcodes_t op = client->last_opcode;
+        const bool continuation = op == WS_TRANSPORT_OPCODES_CONT;
+        const bool data_frame = continuation || op == WS_TRANSPORT_OPCODES_TEXT ||
+                                op == WS_TRANSPORT_OPCODES_BINARY;
+        if (client->payload_len < client->payload_offset ||
+                rlen > client->payload_len - client->payload_offset ||
+                (rlen == 0 && client->payload_len != 0)) {
+            return ESP_FAIL;
+        }
+        client->message_end = false;
+        if (data_frame) {
+            if (client->payload_offset == 0 && continuation != client->fragmented) {
+                ESP_LOGE(TAG, "Invalid WebSocket continuation sequence");
+                return ESP_FAIL;
+            }
+            if (client->payload_offset + rlen == client->payload_len) {
+                client->message_end = esp_transport_ws_get_fin_flag(client->transport);
+                client->fragmented = !client->message_end;
+            }
+        }
+
         xSemaphoreGiveRecursive(client->lock);
 
-        esp_websocket_client_dispatch_event(client, WEBSOCKET_EVENT_DATA, client->rx_buffer, rlen);
+        const esp_err_t dispatched = esp_websocket_client_dispatch_event(
+                client, WEBSOCKET_EVENT_DATA, client->rx_buffer, rlen);
 
         if (xSemaphoreTakeRecursive(client->lock, portMAX_DELAY) != pdPASS) {
             ESP_LOGE(TAG, "Failed to acquire client lock, canceling recv()");
@@ -768,6 +795,9 @@ static esp_err_t esp_websocket_client_recv(esp_websocket_client_handle_t client)
 		if (!client->run || client->state != WEBSOCKET_STATE_CONNECTED) {
 			return ESP_OK;
 		}
+        if (dispatched != ESP_OK) {
+            return ESP_FAIL;
+        }
         client->payload_offset += rlen;
     } while (client->payload_offset < client->payload_len);
 
@@ -849,6 +879,8 @@ static void esp_websocket_client_task(void *pv)
                     client->connection_id = ++next_session;
                 } while (!client->connection_id);
                 client->abort_session = 0;
+                client->fragmented = false;
+                client->message_end = false;
                 client->state = WEBSOCKET_STATE_CONNECTED;
                 client->wait_for_pong_resp = false;
                 client->ping_tick_ms = _tick_get_ms();
