@@ -137,7 +137,10 @@ static int dispatchSetting(
 	}
 
 	case CMD_RESTART: {
-		config_server_graceful_restart(1);
+		if (!config_server_graceful_restart(1)) {
+			strcat(response, "Restart_failed");
+			return ESP_FAIL;
+		}
 		break; // OK
 	}
 
@@ -274,14 +277,22 @@ static int dispatchSetting(
 			memcpy(&level, data, sizeof(level));
 		}
 
-		if (level == 1) {
+		if (level == 0) {
+			wican_device_information(response, response_len, true);
+			if (strlen(response) < response_len) {
+				strcat(response, "\r");
+			}
+			send_to_host(response, 0, q);
+		}
+		else if (level == 1) {
 			wican_debug_mem_usage(send_to_host, q);
 			wican_debug_crash(send_to_host, q);
 		}
-		if (level == 2) {
+		else if (level == 2) {
 			// generate crash
 			abort(); // esp_reset_reason() will return ESP_RST_PANIC
 		}
+
 		break; // OK
 	}
 
@@ -294,6 +305,7 @@ static int dispatchSetting(
 		if (level == 1) {
 			wican_debug_core_dump(send_to_host, q);
 		}
+
 		break; // OK
 	}
 

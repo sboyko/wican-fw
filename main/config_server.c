@@ -93,7 +93,6 @@ const char device_config_default[] = "{\
 \"the_end\":\"11\"\
 }";
 static device_config_t device_config;
-TimerHandle_t xrestartTimer;
 
 /* Max length a file path can have on storage */
 #define FILE_PATH_MAX (ESP_VFS_PATH_MAX + CONFIG_SPIFFS_OBJ_NAME_LEN)
@@ -1319,26 +1318,6 @@ static void config_server_init()
 
 //		fclose(f);
     }
-
-
-    xrestartTimer= xTimerCreate
-                       ( /* Just a text name, not used by the RTOS
-                         kernel. */
-                         "Timer",
-                         /* The timer period in ticks, must be
-                         greater than 0. */
-						 (2000 / portTICK_PERIOD_MS),
-                         /* The timers will auto-reload themselves
-                         when they expire. */
-                         pdTRUE,
-                         /* The ID is used to store a count of the
-                         number of times the timer has expired, which
-                         is initialised to 0. */
-                         ( void * ) 0,
-                         /* Each timer calls the same callback when
-                         it expires. */
-                         vrestartTimerCallback
-                       );
 }
 
 static httpd_handle_t config_httpd_start()
@@ -2169,9 +2148,23 @@ void config_server_set_ble_config(uint8_t b)
 	config_server_graceful_restart(0);
 }
 
-void config_server_graceful_restart(const TickType_t ticksToWait)
+bool config_server_graceful_restart(const TickType_t ticksToWait)
 {
-	xTimerStart( xrestartTimer, ticksToWait );
+	static TimerHandle_t xrestartTimer = NULL;
+
+	if (xrestartTimer == NULL) {
+		xrestartTimer = xTimerCreate("Timer",
+			(1000 / portTICK_PERIOD_MS), // The timer period in ticks, must be greater than 0
+			pdFALSE, // single-shot timer
+			( void * ) 0, // The ID is used to store a count of the number of times the timer has expired, which is initialised to 0.
+			vrestartTimerCallback // Each timer calls the same callback when it expires.
+		);
+	}
+
+	if (xrestartTimer != NULL) {
+		return xTimerStart( xrestartTimer, ticksToWait ) == pdPASS;
+	}
+	return false;
 }
 
 int config_server_get_ws_status()

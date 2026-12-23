@@ -86,6 +86,9 @@ typedef enum {
 // Describe error code depending on its type
 void wican_log_error(char* const buffer, int err_code, const wican_log_error_t err_type);
 
+// Fills like: WiC_(fv:v3.05,hv:v1.50{sec.1},mf:65435,mm:24354,a:56fe6c7765e2,w:agent002)
+void wican_device_information(char* buff, const size_t buff_size, const bool nvs_verify);
+
 // Output overall memory usage and the list of all tasks with uxTaskGetStackHighWaterMark
 void wican_debug_mem_usage(
 	bool (*send_to_host)(const char*, uint32_t, QueueHandle_t *q),

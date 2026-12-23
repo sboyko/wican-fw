@@ -19,12 +19,6 @@
  */
 #include <freertos/FreeRTOS.h>
 #include <esp_timer.h>
-#include <esp_ota_ops.h>
-#include <esp_mac.h>
-#include <esp_flash_encrypt.h>
-#include <esp_secure_boot.h>
-#include <esp_efuse.h>
-#include <esp_efuse_table.h>
 
 #include "esp_log_wican.h"
 #include "can.h"
@@ -1853,86 +1847,6 @@ static char* elm327_set_prgen(const char* command_str)
 	return "prgen_disabled_CANERROR";
 }
 
-static void fillDeviceInformation(char* buff)
-{
-	// fills like: WiC_(fv:v3.05,hv:v1.50{rel}{nve},mf:65435,mm:24354,a:56fe6c7765e2,w:agent002)
-
-	int offset = 0;
-	offset += sprintf(buff + offset, "WiC_(");
-
-	const esp_partition_t* running = esp_ota_get_running_partition();
-	esp_app_desc_t running_app_info;
-	if (running && esp_ota_get_partition_description(running, &running_app_info) == ESP_OK) {
-		offset += sprintf(buff + offset, "fv:%c.%c%c,",
-			running_app_info.version[1], running_app_info.version[2], running_app_info.version[3]
-		);
-
-		offset += sprintf(buff + offset, "hv:%c.%c%c{",
-			running_app_info.version[7], running_app_info.version[8], running_app_info.version[9]
-		);
-
-		// Security health check
-		bool releaseMode = true;
-		if (!esp_secure_boot_enabled()) {
-			offset += sprintf(buff + offset, "sb_");
-			releaseMode = false;
-		}
-		if (!esp_flash_encryption_cfg_verify_release_mode()) {
-			offset += sprintf(buff + offset, "fl_");
-			releaseMode = false;
-		}
-		if (!esp_efuse_read_field_bit(ESP_EFUSE_DIS_DOWNLOAD_MODE)) {
-			offset += sprintf(buff + offset, "dl_");
-			releaseMode = false;
-		}
-		if (esp_efuse_get_key_purpose(EFUSE_BLK_KEY0) != ESP_EFUSE_KEY_PURPOSE_SECURE_BOOT_DIGEST0 // Secure Boot v2 public key digest
-			|| esp_efuse_get_key_purpose(EFUSE_BLK_KEY1) != ESP_EFUSE_KEY_PURPOSE_XTS_AES_128_KEY  // Flash Encryption key
-			|| esp_efuse_get_key_purpose(EFUSE_BLK_KEY3) != ESP_EFUSE_KEY_PURPOSE_HMAC_UP          // NVS encryption key
-			|| esp_efuse_get_key_purpose(EFUSE_BLK_KEY4) != ESP_EFUSE_KEY_PURPOSE_HMAC_UP          // WiCAN Commands encryption key with Admin password
-			|| esp_efuse_get_key_purpose(EFUSE_BLK_KEY5) != ESP_EFUSE_KEY_PURPOSE_HMAC_UP          // WiCAN Commands encryption key (default, for initalization)
-			) {
-			offset += sprintf(buff + offset, "ks_");
-			releaseMode = false;
-		}
-		if (!settings_enciphered()) {
-			offset += sprintf(buff + offset, "nv_");
-			releaseMode = false;
-		}
-
-		if (!releaseMode) {
-			offset += sprintf(buff + offset, "}{");
-		}
-		offset += sprintf(buff + offset, "sec.%d},", (int)esp_efuse_read_secure_version());
-	} else {
-		offset += sprintf(buff + offset, "fv:__,hv:__,");
-	}
-
-	multi_heap_info_t info = {0};
-	heap_caps_get_info(&info, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT); // internal RAM, memory capable to store data or to create new task
-	// info.total_free_bytes;    // total currently free in all non-continues blocks
-	// info.minimum_free_bytes;  // minimum free ever
-	// info.largest_free_block;  // largest continues block to allocate big array
-
-	offset += sprintf(buff + offset, "mf:%d,mm:%d,", info.total_free_bytes, info.minimum_free_bytes);
-
-	char buffer[LEN_WS_UIN] = {0};
-	ESP_ERROR_CHECK(esp_efuse_mac_get_default((uint8_t*)buffer));
-	offset += sprintf(buff + offset, "a:%02x%02x%02x%02x%02x%02x",
-			buffer[0], buffer[1], buffer[2],
-			buffer[3], buffer[4], buffer[5]
-	);
-
-	// WEB Remote Customer (optional)
-	buffer[0] = 0;
-	settings_get_string(CFG_WS_UIN, buffer, sizeof(buffer));
-	if (buffer[0] != 0) {
-		offset += sprintf(buff + offset, ",w:%s", buffer);
-	}
-
-	strcat(buff, ")");
-}
-
-
 const xelm327_cmd_t elm327_commands[] = {
 											{"spc", elm327_special_send},//special send (Abit specific - should be the first in the list)
 											{"prs", elm327_perm_send},//send permanent command (Abit specific - should be the first in the list)
@@ -2041,7 +1955,7 @@ void elm327_process_cmd(const uint8_t *buf, const uint8_t len, QueueHandle_t *q,
 
 							if (!strncmp(cmd_buffer+2, "ws", 2)) {
 								strcat(cmd_response, ret_ptr);
-								fillDeviceInformation(cmd_response + strlen(cmd_response));
+								wican_device_information(cmd_response + strlen(cmd_response), sizeof(cmd_response) - strlen(cmd_response), false);
 							} else if (!strncmp(cmd_buffer+2, "sp", 2) && strncmp(cmd_buffer+2, "spc", 3) != 0) {
 								fill_protocol_info(cmd_response, sizeof(cmd_response) - 10);
 								strcat(cmd_response, ret_ptr);

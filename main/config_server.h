@@ -95,6 +95,6 @@ char *config_server_get_mqtt_tx_topic(void);
 char *config_server_get_mqtt_rx_topic(void);
 char *config_server_get_mqtt_status_topic(void);
 
-void config_server_graceful_restart(const TickType_t ticksToWait);
+bool config_server_graceful_restart(const TickType_t ticksToWait);
 
 int config_server_get_ws_status();

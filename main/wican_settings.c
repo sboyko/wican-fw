@@ -72,7 +72,7 @@ static const cfg_desc_t s_descriptors[CFG_SETTINGS_COUNT] = {
 	[CFG_CRASH_COUNTER] = DESC_I32("crashes", 0), // internal (not initialized via WicanAdmin)
 	[CFG_CRASH_REASON] = DESC_I32("crash_reason", 0), // internal (not initialized via WicanAdmin)
 
-	[CFG_TEST_CANARY] = DESC_STR("canary", "", LEN_TEST_CANARY, 0),
+	[CFG_TEST_CANARY] = DESC_STR("canary", "", LEN_TEST_CANARY, 0), // internal (not initialized via WicanAdmin)
 	[CFG_WIC_PASS] = DESC_STR("wic_pass", "", LEN_WIC_PASS, 0),
 	[CFG_WIC_NAME] = DESC_STR("wic_name", "", LEN_WIC_NAME, OFF_WIC_NAME),
 	[CFG_WIFI_AP_PASS] = DESC_STR("ap_pass", "", LEN_WIFI_AP_PASS, 0),
@@ -113,7 +113,7 @@ esp_err_t settings_init()
 }
 
 /**
- * Проверяет (без записи во Flash), что секрет не хранится в открытом виде ни на одной странице раздела "nvs".
+ * Проверяет (путем записи тестового значения во Flash), что секрет не хранится в открытом виде ни на одной странице раздела "nvs".
  */
 bool settings_enciphered()
 {
@@ -121,19 +121,22 @@ bool settings_enciphered()
 		return false;
 	}
 
-	// first check that ordinal read returns 'canary'
-	char secret[LEN_TEST_CANARY];
-	if (settings_get_string(CFG_TEST_CANARY, secret, sizeof(secret)) != ESP_OK
-		|| strcmp(secret, s_descriptors[CFG_TEST_CANARY].nvs_key) != 0
-		) {
+	// write value to test (that is 'canary')
+	const char* secret = s_descriptors[CFG_TEST_CANARY].nvs_key;
+	const size_t secret_size = strlen(secret);
+	if (settings_set_string(CFG_TEST_CANARY, secret) != ESP_OK) {
+		ESP_LOGE(TAG, "Fails to write test value");
 		return false;
 	}
 
-	return true;
-	
-	// Lookup for 'canary' via raw flash reading.
-	// Actually code below should be run only once, no need to have in firmware.
-	/*
+	char secret_copy[LEN_TEST_CANARY];
+	if (settings_get_string(CFG_TEST_CANARY, secret_copy, sizeof(secret_copy)) != ESP_OK
+		|| strcmp(secret, secret_copy) != 0) {
+		ESP_LOGE(TAG, "Fails to read test value");
+		return false;
+	}
+
+	// Lookup test value via raw flash reading
 
 	// 1. Находим раздел "nvs"
 	const esp_partition_t* nvs_part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_NVS, "nvs");
@@ -171,8 +174,8 @@ bool settings_enciphered()
 		}
 
 		// Ищем совпадение секрета в области записей (со смещения 0x40 до конца страницы)
-		for (size_t i = 0x40; i <= page_size - sizeof(secret); i++) {
-			if (memcmp(page_buf + i, secret, sizeof(secret)) == 0) {
+		for (size_t i = 0x40; i <= page_size - secret_size; i++) {
+			if (memcmp(page_buf + i, secret, secret_size) == 0) {
 				ESP_LOGE(TAG, "LEAK: Secret found in plain view on page 0x%x (offset 0x%x)!", offset, i);
 				is_encrypted = false;
 				break;
@@ -190,7 +193,6 @@ bool settings_enciphered()
 		ESP_LOGI(TAG, "Audit completed: no plaintext found in Flash.");
 	}
 	return is_encrypted;
-	*/
 }
 
 /**

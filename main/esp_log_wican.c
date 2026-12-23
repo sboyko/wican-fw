@@ -3,8 +3,12 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <mbedtls/error.h>
-#include <esp_partition.h>
 #include <esp_core_dump.h>
+#include <esp_ota_ops.h>
+#include <esp_flash_encrypt.h>
+#include <esp_secure_boot.h>
+#include <esp_efuse_table.h>
+#include <esp_mac.h>
 
 #include "types.h"
 #include "wican_settings.h"
@@ -32,11 +36,161 @@ void wican_log_error(char* const buffer, int err_code, const wican_log_error_t e
 	}
 }
 
+// Factory profile: both signing digests must be usable, slot 2 revoked.
+// Digest indices refer to key purposes, not physical eFuse block numbers.
+static bool HasProtectedKeyBlock(esp_efuse_block_t block)
+{
+	return esp_efuse_get_key_dis_write(block)
+		&& esp_efuse_get_keypurpose_dis_write(block);
+}
+
+static bool HasActiveBootDigest(esp_efuse_purpose_t purpose, unsigned index)
+{
+	esp_efuse_block_t block;
+	if (esp_efuse_get_digest_revoke(index) ||
+		!esp_efuse_find_purpose(purpose, &block) || block > EFUSE_BLK_KEY2 ||
+		!HasProtectedKeyBlock(block) || esp_efuse_get_key_dis_read(block)) {
+		return false;
+	}
+
+	// Check only public digests. A read error must not look like a valid key.
+	uint8_t digest[32] = {0};
+	if (esp_efuse_read_block(block, digest, 0, sizeof(digest) * 8) != ESP_OK) {
+		return false;
+	}
+	for (size_t i = 0; i < sizeof(digest); ++i) {
+		if (digest[i] != 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool HasProtectedSecretKeys(void)
+{
+	esp_efuse_block_t xts;
+	if (!esp_efuse_find_purpose(ESP_EFUSE_KEY_PURPOSE_XTS_AES_128_KEY, &xts) ||
+		xts > EFUSE_BLK_KEY2 || !HasProtectedKeyBlock(xts) ||
+		!esp_efuse_get_key_dis_read(xts)) {
+		return false;
+	}
+
+	// NVS, STG and STC use fixed HMAC key IDs. Protected keys read as zero.
+	for (esp_efuse_block_t block = EFUSE_BLK_KEY3; block <= EFUSE_BLK_KEY5; ++block) {
+		if (esp_efuse_get_key_purpose(block) != ESP_EFUSE_KEY_PURPOSE_HMAC_UP ||
+			!HasProtectedKeyBlock(block) || !esp_efuse_get_key_dis_read(block)) {
+			return false;
+		}
+	}
+	return true;
+}
+
 /**
  * Output:
+ *  Security OK - WiC_(fv:v3.05,hv:v1.50{sec.1},mf:65435,mm:24354,a:56fe6c7765e2,w:agent002) 
+ *  Security fails - WiC_(fv:v3.05,hv:v1.50{sb_dl_}{sec.1},mf:65435,mm:24354,a:56fe6c7765e2,w:agent002)
+ *   where:
+ *   sb_  secure boot not enabled
+ *   fl_  flash encryption not in release mode
+ *   dl_  download mode is enabled
+ *   kd0_  SECURE_BOOT_DIGEST0 not set
+ *   kd1_  SECURE_BOOT_DIGEST1 not set
+ *   kr2_  Secure boot digest revocation bit not set
+ *   ks_  Secret keys for HMAC not set
+ *   nv_  NVS encryption fails
+ */
+void wican_device_information(char* buff, const size_t buff_size, const bool nvs_verify)
+{
+	int offset = 0;
+	offset += sprintf(buff + offset, "WiC_(");
+
+	const esp_partition_t* running = esp_ota_get_running_partition();
+	esp_app_desc_t running_app_info;
+	if (running && esp_ota_get_partition_description(running, &running_app_info) == ESP_OK) {
+		offset += sprintf(buff + offset, "fv:%c.%c%c,",
+			running_app_info.version[1], running_app_info.version[2], running_app_info.version[3]
+		);
+
+		offset += sprintf(buff + offset, "hv:%c.%c%c{",
+			running_app_info.version[7], running_app_info.version[8], running_app_info.version[9]
+		);
+
+		// Security health check
+		bool releaseMode = true;
+		if (!esp_secure_boot_enabled()) {
+			offset += sprintf(buff + offset, "sb_");
+			releaseMode = false;
+		}
+		if (!esp_flash_encryption_cfg_verify_release_mode()) {
+			offset += sprintf(buff + offset, "fl_");
+			releaseMode = false;
+		}
+		if (!esp_efuse_read_field_bit(ESP_EFUSE_DIS_DOWNLOAD_MODE)) {
+			offset += sprintf(buff + offset, "dl_");
+			releaseMode = false;
+		}
+		if (!HasActiveBootDigest(ESP_EFUSE_KEY_PURPOSE_SECURE_BOOT_DIGEST0, 0)) {
+			offset += sprintf(buff + offset, "kd0_");
+			releaseMode = false;
+		}
+		if (!HasActiveBootDigest(ESP_EFUSE_KEY_PURPOSE_SECURE_BOOT_DIGEST1, 1)) {
+			offset += sprintf(buff + offset, "kd1_");
+			releaseMode = false;
+		}
+		if (!esp_efuse_get_digest_revoke(2)) {
+			offset += sprintf(buff + offset, "kr2_");
+			releaseMode = false;
+		}
+		if (!HasProtectedSecretKeys()) {
+			offset += sprintf(buff + offset, "ks_");
+			releaseMode = false;
+		}
+		if (nvs_verify) {
+			if (!settings_enciphered()) {
+				offset += sprintf(buff + offset, "nv_");
+				releaseMode = false;
+			}
+		}
+
+		if (!releaseMode) {
+			offset += sprintf(buff + offset, "}{");
+		}
+		offset += sprintf(buff + offset, "sec.%d},", (int)esp_efuse_read_secure_version());
+	}
+	else {
+		offset += sprintf(buff + offset, "fv:__,hv:__,");
+	}
+
+	multi_heap_info_t info = {0};
+	heap_caps_get_info(&info, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT); // internal RAM, memory capable to store data or to create new task
+	// info.total_free_bytes;    // total currently free in all non-continues blocks
+	// info.minimum_free_bytes;  // minimum free ever
+	// info.largest_free_block;  // largest continues block to allocate big array
+
+	offset += sprintf(buff + offset, "mf:%d,mm:%d,", info.total_free_bytes, info.minimum_free_bytes);
+
+	char buffer[LEN_WS_UIN] = {0};
+	ESP_ERROR_CHECK(esp_efuse_mac_get_default((uint8_t*)buffer));
+	offset += sprintf(buff + offset, "a:%02x%02x%02x%02x%02x%02x",
+			buffer[0], buffer[1], buffer[2],
+			buffer[3], buffer[4], buffer[5]
+	);
+
+	// WEB Remote Customer (optional)
+	buffer[0] = 0;
+	settings_get_string(CFG_WS_UIN, buffer, sizeof(buffer));
+	if (buffer[0] != 0) {
+		offset += sprintf(buff + offset, ",w:%s", buffer);
+	}
+
+	strcat(buff, ")");
+}
+
+/**
+ * Output:
+ *  heap integrity check
  *  list of all tasksk with uxTaskGetStackHighWaterMark
  *  overall memory usage
- *  heap integrity check
  */
 void wican_debug_mem_usage(
 	bool (*send_to_host)(const char*, uint32_t, QueueHandle_t *q),
@@ -181,6 +335,10 @@ static const char* reset_reason_to_str(esp_reset_reason_t reason)
 	}
 }
 
+/**
+ * Output:
+ *  Crash dump information
+ */
 void wican_debug_crash(
 	bool (*send_to_host)(const char*, uint32_t, QueueHandle_t *q),
 	QueueHandle_t *q
