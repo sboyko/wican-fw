@@ -51,3 +51,6 @@ modules.order
 Module.symvers
 Mkfile.old
 dkms.conf
+
+# Local Secure Boot signing keys
+/sign/production_keys/

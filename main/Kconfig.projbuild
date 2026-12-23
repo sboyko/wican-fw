@@ -12,3 +12,12 @@ config ESP_WIFI_PASSWORD
     help
 	WiFi password (WPA or WPA2) for the example to use.
 endmenu
+
+config WICAN_BOOTLOADER_BACKUP_KEY
+    string "WiCan backup RSA-3072 private key for bootloader signing"
+    depends on SECURE_BOOT_V2_RSA_ENABLED && SECURE_BOOT_BUILD_SIGNED_BINARIES
+    default ""
+    help
+        Set a path relative to the project root or an absolute path.
+        Leave empty for standard single-key signing. Only the bootloader
+        uses the second key. Keep private keys outside version control.

@@ -519,6 +519,7 @@ CONFIG_PARTITION_TABLE_MD5=y
 CONFIG_ESP_WIFI_SSID="myssid"
 CONFIG_ESP_WIFI_PASSWORD="mypassword"
 # end of Example Configuration
+CONFIG_WICAN_BOOTLOADER_BACKUP_KEY="sign/production_keys/secure_boot_backup_key.pem"
 
 #
 # Compiler options
