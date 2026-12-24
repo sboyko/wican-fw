@@ -1,4 +1,5 @@
 build/
+build_rel/
 esp_idf_components/
 # Prerequisites
 *.d

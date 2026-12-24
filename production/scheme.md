@@ -25,6 +25,25 @@
 idf.py -B build_rel -D SDKCONFIG=sdkconfig.rel build
 ```
 
+Проверка подписанного release-билда
+
+```bat
+# Bootloader. Должно быть ровно два валидных блока
+python -m espsecure signature_info_v2 build_rel/bootloader/bootloader.bin
+
+# Bootloader. Основной ключ
+python -m espsecure verify_signature --version 2 --keyfile sign_local/production_keys/secure_boot_signing_key.pem build_rel/bootloader/bootloader.bin
+
+# Bootloader. Резервный ключ
+python -m espsecure verify_signature --version 2 --keyfile sign_local/production_keys/secure_boot_backup_key.pem build_rel/bootloader/bootloader.bin
+
+# Application. Должен быть ровно один валидный блок
+python -m espsecure signature_info_v2 build_rel/wican-fw-usb_v3xx_hv150.bin
+
+# Application. Основной и единственный ключ
+python -m espsecure verify_signature --version 2 --keyfile sign_local/production_keys/secure_boot_signing_key.pem build_rel/wican-fw-usb_v3xx_hv150.bin
+```
+
 2. Предварительная проверка производственного комплекта
 
 | Проверка | Ожидаемый результат |
@@ -212,7 +231,7 @@ Date,Time,MAC,Stage,Status,ErrorCode,ErrorDescription
 
 Ожидание готовности выполняется командой
 ```bat
-MfcGuardantAdmin -ping_stc 90
+MfcGuardant -ping_stc 90
 REM Выполняем CMD_PING для BLOCK_KEY5 каждую секунду в течение не более 90 секунд
 REM Ждем ответа "OK", как только получаем, значит связь есть
 ```
@@ -222,11 +241,11 @@ REM Ждем ответа "OK", как только получаем, значи
 
 10. (ПК через UART)	Проверка состояния защитных механизмов
 ```bat
-MfcGuardantAdmin -read_info > <MAC_без_двоеточий>_wican_boot.txt
+MfcGuardant -read_info > <MAC_без_двоеточий>_wican_boot.txt
 ```
 
-`MfcGuardantAdmin -read_info` вызывает защищённую команду CMD_DEBUG_MEMORY для BLOCK_KEY5 с level = 0.
-Перед началом каждой независимой защищённой сессии `MfcGuardantAdmin` выполняет сброс предыдущего контекста посредством предусмотренной протоколом пустой команды.
+`MfcGuardant -read_info` вызывает защищённую команду CMD_DEBUG_MEMORY для BLOCK_KEY5 с level = 0.
+Перед началом каждой независимой защищённой сессии `MfcGuardant` выполняет сброс предыдущего контекста посредством предусмотренной протоколом пустой команды.
 
 Критерии корректного состояния защитных механизмов
 
@@ -256,13 +275,13 @@ OK
 
 11. (MFC-утилита)	Инициализация настроек через -init_settings
 ```bat
-MfcGuardantAdmin -init_settings wican_settings.ini
+MfcGuardant -init_settings wican_settings.ini
 REM Ждем ответа "OK"
 ```
 
-`MfcGuardantAdmin -init_settings` вызывает защищённые команды CMD_SETTING_SET для BLOCK_KEY5.
+`MfcGuardant -init_settings` вызывает защищённые команды CMD_SETTING_SET для BLOCK_KEY5.
 После записи всех настроек автоматически вызывается CMD_RESTART (корректный перезапуск).
-Перед началом каждой независимой защищённой сессии `MfcGuardantAdmin` выполняет сброс предыдущего контекста посредством предусмотренной протоколом пустой команды.
+Перед началом каждой независимой защищённой сессии `MfcGuardant` выполняет сброс предыдущего контекста посредством предусмотренной протоколом пустой команды.
 
 Требования к wican_settings.ini
 ```txt
@@ -291,7 +310,7 @@ REM Ждем ответа "OK"
 REM Пауза на 3 секунды
 timeout /t 3 /nobreak >nul
 
-MfcGuardantAdmin -ping_stc 15
+MfcGuardant -ping_stc 15
 REM Выполняем CMD_PING для BLOCK_KEY5 каждую секунду в течение не более 15 секунд
 REM Ждем ответа "OK", как только получаем, значит связь есть
 ```
@@ -300,13 +319,13 @@ REM Ждем ответа "OK", как только получаем, значи
 
 12. (MFC-утилита)	Проверка сохранности настроек
 ```bat
-MfcGuardantAdmin -verify_settings wican_settings.ini > <MAC_без_двоеточий>_wican_configured.txt
-MfcGuardantAdmin -read_debug > <MAC_без_двоеточий>_wican_debug.txt
+MfcGuardant -verify_settings wican_settings.ini > <MAC_без_двоеточий>_wican_configured.txt
+MfcGuardant -read_debug > <MAC_без_двоеточий>_wican_debug.txt
 ```
 
-`MfcGuardantAdmin -verify_settings` вызывает защищённые команды CMD_SETTING_GET для BLOCK_KEY4 (с использованием пароля).
-`MfcGuardantAdmin -read_debug` вызывает защищённую команду CMD_DEBUG_MEMORY для BLOCK_KEY4 (с использованием пароля) c level = 1.
-Перед началом каждой независимой защищённой сессии `MfcGuardantAdmin` выполняет сброс предыдущего контекста посредством предусмотренной протоколом пустой команды.
+`MfcGuardant -verify_settings` вызывает защищённые команды CMD_SETTING_GET для BLOCK_KEY4 (с использованием пароля).
+`MfcGuardant -read_debug` вызывает защищённую команду CMD_DEBUG_MEMORY для BLOCK_KEY4 (с использованием пароля) c level = 1.
+Перед началом каждой независимой защищённой сессии `MfcGuardant` выполняет сброс предыдущего контекста посредством предусмотренной протоколом пустой команды.
 
 Критерии корректного выполнения
 - последняя непустая строка каждого из двух файлов
@@ -349,7 +368,7 @@ Date,Time,MAC,Stage,Status,ErrorCode,ErrorDescription
 
 # Обработка ошибок выполнения процедуры ввода в эксплуатацию
 
-- Любой ненулевой код возврата esptool.py, espefuse.py или MfcGuardantAdmin останавливает выполнение дальнейших технологических операций. 
+- Любой ненулевой код возврата esptool.py, espefuse.py или MfcGuardant останавливает выполнение дальнейших технологических операций. 
   Устанавливается соответствующий текущему этапу статус ошибки и выполняется обязательная регистрация результата в производственных журналах.
   Код возврата каждой команды проверяется непосредственно после её завершения.
 - Повторная запись уже запрограммированных блоков запрещена.
@@ -360,3 +379,17 @@ Date,Time,MAC,Stage,Status,ErrorCode,ErrorDescription
 - Любой непройденный или пропущенный обязательный функциональный тест исключает присвоение статуса PASS. 
 - Успешное завершение MFC-утилиты требует нулевого кода возврата, корректного содержимого ответа и завершающей строки OK.
 - При получении `FAIL` или `QUARANTINE` дальнейшие технологические операции прекращаются, но регистрация результатов обязательно выполняется.
+
+# Формат командной строки MfcGuardant
+
+| Команда | Аргумент | Результат при успехе |
+|---|---|---|
+| `-ping_stc` | Целое число | `OK` |
+| `-read_info` | Нет | `WiC_(...)\rOK` |
+| `-read_debug` | Нет | `text1\rtext2\rtext3\rOK` |
+| `-init_settings` | Имя INI-файла | `OK` |
+| `-verify_settings` | Имя INI-файла | `OK` |
+| Без параметров | — | Обычный запуск GUI |
+
+При любой ошибке возвращается текст ошибки без завершающего OK и ненулевой код завершения.
+

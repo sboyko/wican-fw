@@ -554,8 +554,7 @@ $PMTK314,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0\
 }
 
 // Используем аппаратный ШИМ (LEDC) в ESP32-C3
-#define TOTAL_STEPS    (75)
-#define STEP_DELAY_MS  (20) // so ANIMATION_TIME_MS is 75*20 = 1500 ms
+#define TOTAL_STEPS    (80)
 
 // Функция расчета ШИМ на основе кубического полинома (CIE 1931)
 // @param step Текущий шаг от 0 до TOTAL_STEPS
@@ -616,6 +615,7 @@ static void ping_pong_task(void *pvParameters)
 
 	while(true)
 	{
+		const int STEP_DELAY_MS = getHostTxQueue() ? 8 : 20; // so ANIMATION_TIME_MS is TOTAL_STEPS*20 = 1600 ms
 		vTaskDelayUntil(&prevWakeup, pdMS_TO_TICKS(STEP_DELAY_MS));
 
 		ledc_set_duty(LEDC_MODE, LEDC_CHANNEL, calculate_log_duty(step));
