@@ -25,6 +25,25 @@
 idf.py -B build_rel -D SDKCONFIG=sdkconfig.rel build
 ```
 
+Проверка подписанного release-билда
+
+```bat
+# Bootloader. Должно быть ровно два валидных блока
+python -m espsecure signature_info_v2 build_rel/bootloader/bootloader.bin
+
+# Bootloader. Основной ключ
+python -m espsecure verify_signature --version 2 --keyfile sign_local/production_keys/secure_boot_signing_key.pem build_rel/bootloader/bootloader.bin
+
+# Bootloader. Резервный ключ
+python -m espsecure verify_signature --version 2 --keyfile sign_local/production_keys/secure_boot_backup_key.pem build_rel/bootloader/bootloader.bin
+
+# Application. Должен быть ровно один валидный блок
+python -m espsecure signature_info_v2 build_rel/wican-fw-usb_v311_hv150.bin
+
+# Application. Основной и единственный ключ
+python -m espsecure verify_signature --version 2 --keyfile sign_local/production_keys/secure_boot_signing_key.pem build_rel/wican-fw-usb_v311_hv150.bin
+```
+
 2. Предварительная проверка производственного комплекта
 
 | Проверка | Ожидаемый результат |
@@ -360,3 +379,17 @@ Date,Time,MAC,Stage,Status,ErrorCode,ErrorDescription
 - Любой непройденный или пропущенный обязательный функциональный тест исключает присвоение статуса PASS. 
 - Успешное завершение MFC-утилиты требует нулевого кода возврата, корректного содержимого ответа и завершающей строки OK.
 - При получении `FAIL` или `QUARANTINE` дальнейшие технологические операции прекращаются, но регистрация результатов обязательно выполняется.
+
+# Формат командной строки MfcGuardantAdmin
+
+| Команда | Аргумент | Результат при успехе |
+|---|---|---|
+| `-ping_stc` | Целое число | `OK` |
+| `-read_info` | Нет | `WiC_(...)\rOK` |
+| `-read_debug` | Нет | `text1\rtext2\rtext3\rOK` |
+| `-init_settings` | Имя INI-файла | `OK` |
+| `-verify_settings` | Имя INI-файла | `OK` |
+| Без параметров | — | Обычный запуск GUI |
+
+При любой ошибке возвращается текст ошибки без завершающего OK и ненулевой код завершения.
+
