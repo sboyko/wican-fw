@@ -17,6 +17,8 @@ def public_numbers(path):
 
 
 def sign(directory, primary, backup):
+    print("[WiCAN] sign_bootloader.py started", flush=True)
+
     unsigned = directory / "bootloader-unsigned.bin"
     output = directory / "bootloader.bin"
     # Do not leave IDF's single-signature image available if signing fails.
@@ -36,6 +38,7 @@ def sign(directory, primary, backup):
             subprocess.run(tool + ["verify_signature", "--version", "2",
                                    "--keyfile", key, image], check=True)
         image.replace(output)
+        print("[WiCAN] Bootloader signed and verified with both RSA-3072 keys", flush=True)
 
 
 if __name__ == "__main__":

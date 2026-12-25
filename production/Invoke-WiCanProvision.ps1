@@ -12,6 +12,16 @@
     из конфигурации утилиты. Вывод должен завершаться отдельной строкой OK.
     Скрипт сохраняет только диагностические строки и подтверждения, без значений из INI.
     Не отключайте питание при первом запуске даже при ошибке связи.
+    Реализовано:
+    - Проверка ESP-IDF, esptool, SHA-256, подписей RSA, flash_args и INI.
+    - Проверка исходного состояния eFuse и уникальности MAC.
+    - Стирание Flash, генерация индивидуального HMAC и запись KEY3–KEY5.
+    - Проверка записанных eFuse и прошивка release-билда.
+    - Первый запуск, проверка защиты, инициализация и проверка настроек.
+    - Диагностика перезагрузки.
+    - Все четыре CSV-журнала и дополнительный журнал переходов состояний.
+    - Обработка FAIL и QUARANTINE.
+    Перед необратимыми операциями скрипт запросит подтверждение прочитанного MAC.
 .PARAMETER Kit
     Каталог с build_rel, primary.pem, backup.pem (открытые ключи), hmac4.bin, hmac5.bin,
     wican_settings.ini и MfcGuardantAdmin.exe. Хранить вне Git с ограниченным доступом.
@@ -35,13 +45,16 @@
 .PARAMETER Python
     Интерпретатор Python из активированного окружения ESP-IDF.
 .EXAMPLE
-    ./Invoke-WiCanProvision.ps1 -Kit D:\Kit -KeySetId 01 -ExportCandidate > D:\Review\candidate.json
+    Формирование проекта эталонного манифеста
+    ./production/Invoke-WiCanProvision.ps1 -Kit C:\WProd\Kit -KeySetId 01 -ExportCandidate > C:\WProd\Review\candidate.json
 .EXAMPLE
-    ./Invoke-WiCanProvision.ps1 -Kit D:\Kit -KeySetId 01 -Manifest D:\Approved\v311.json
+    Проверка комплекта без подключения адаптера
+    ./production/Invoke-WiCanProvision.ps1 -Kit C:\WProd\Kit -KeySetId 01 -Manifest C:\WProd\Approved\v311.json
 .EXAMPLE
-    ./Invoke-WiCanProvision.ps1 -Kit D:\Kit -KeySetId 01 -Manifest D:\Approved\v311.json -Program -Port COM7
+    Производственное программирование
+    ./production/Invoke-WiCanProvision.ps1 -Kit C:\WProd\Kit -KeySetId 01 -Manifest C:\WProd\Approved\v311.json -Program -Port COM7
 .NOTES
-    Семь проверок стенда подтверждает оператор. Обязательные команды MFC и формат INI см. scheme.md.
+    Семь проверок стенда подтверждает оператор. Обязательные команды MFC-утилиты и формат INI см. scheme.md.
     В каталоге Kit нужны только доверенные файлы. Подкаталог build_rel сохраняет пути ESP-IDF.
     Формат INI соответствует scheme.md, UTF-8, без секций. Требуются 11 параметров.
     Подтверждение на стенде выполняется вводом OK после каждой фактической проверки.
@@ -125,7 +138,8 @@ function Invoke-Tool {
         [string]$File,
         [string[]]$Arguments,
         [int]$Seconds = 120,
-        [string]$Directory = $Kit
+        [string]$Directory = $Kit,
+        [string]$CheckName
     )
 
     # Не передаём аргументы командной оболочке и не выводим дампы утилит в журнал ошибок.
@@ -134,7 +148,13 @@ function Invoke-Tool {
     $start.FileName = $File
     $start.WorkingDirectory = $Directory
     $start.UseShellExecute = $false
-    $start.Environment['PYTHONSAFEPATH'] = '1'
+    # idf.py импортирует модули из собственного каталога tools. Для -m исключаем каталог комплекта.
+    if ($Arguments[0] -eq '-m') {
+        $start.Environment['PYTHONSAFEPATH'] = '1'
+    } elseif ($CheckName -eq 'idf.py --version') {
+        $null = $start.Environment.Remove('PYTHONSAFEPATH')
+    }
+    $operation = if ($CheckName) { $CheckName } else { $Stage }
     $start.RedirectStandardOutput = $true
     $start.RedirectStandardError = $true
     foreach ($item in $Arguments) {
@@ -148,14 +168,28 @@ function Invoke-Tool {
             $process.Kill($true)
             $process.WaitForExit()
             $script:Code = 'TIMEOUT'
-            throw "Истекло время выполнения на этапе $Stage."
+            throw "Истекло время выполнения на этапе $operation."
         }
+        $stdout = $output.GetAwaiter().GetResult()
+        $stderr = $errors.GetAwaiter().GetResult()
         if ($process.ExitCode -ne 0) {
             $script:Code = [string]$process.ExitCode
-            throw "Ошибка на этапе $Stage, код $Code."
+            $message = "$operation, код $Code."
+            if ($CheckName) {
+                # Выводим только известные причины. Не копируем произвольный вывод процесса в журнал.
+                $diagnostic = "$stderr`n$stdout"
+                if ($diagnostic -match "No module named '?([a-zA-Z0-9_.]+)") {
+                    $message += " Не найден модуль $($Matches[1])."
+                }
+                if ($Arguments[1] -eq 'espsecure') {
+                    $message += ' Проверьте подпись образа и соответствие открытого ключа.'
+                } else {
+                    $message += " Проверьте окружение ESP-IDF и Python ($File)."
+                }
+            }
+            throw $message
         }
-        $null = $errors.GetAwaiter().GetResult()
-        return $output.GetAwaiter().GetResult()
+        return $stdout
     } finally {
         $process.Dispose()
     }
@@ -321,7 +355,8 @@ function Test-ImageSignature {
     param ([string]$Image, [string]$Key, [int]$Block, [int]$Count)
 
     $arguments = @('-m', 'espsecure', 'verify_signature', '--version', '2', '--keyfile', $Key, $Image)
-    $response = Invoke-Tool -File $Python -Arguments $arguments
+    $check = "espsecure verify_signature ($Image, $Key)"
+    $response = Invoke-Tool -File $Python -Arguments $arguments -CheckName $check
     $valid = [regex]::Matches($response, 'Signature block \d is valid \(RSA\)\.')
     $verified = [regex]::Matches($response, 'Signature block (\d) verification successful using the supplied key')
     if ($valid.Count -ne $Count -or $verified.Count -ne 1 -or $verified[0].Groups[1].Value -ne "$Block") {
@@ -363,10 +398,13 @@ function Test-Kit {
             throw 'Для записи требуется Windows с локальным фиксированным томом NTFS для TEMP.'
         }
     }
-    $release = Invoke-Tool -File $Python -Arguments @($idf, '--version')
-    $version = Invoke-Tool -File $Python -Arguments @('-m', 'esptool', 'version')
-    if ($release -cnotmatch '(?m)^ESP-IDF v5\.5\.5\s*$' -or $version -notmatch '(?m)^4\.14\.0\s*$') {
-        throw 'Требуются ESP-IDF v5.5.5 и esptool 4.14.0.'
+    $release = Invoke-Tool -File $Python -Arguments @($idf, '--version') -CheckName 'idf.py --version'
+    if ($release -cnotmatch '(?m)^ESP-IDF v5\.5\.5\s*$') {
+        throw 'idf.py --version не подтвердил ESP-IDF v5.5.5.'
+    }
+    $version = Invoke-Tool -File $Python -Arguments @('-m', 'esptool', 'version') -CheckName 'esptool version'
+    if ($version -notmatch '(?m)^4\.14\.0\s*$') {
+        throw 'esptool version не подтвердил esptool 4.14.0.'
     }
     if (-not $ExportCandidate) {
         $approved = Get-Content -LiteralPath $Manifest -Raw | ConvertFrom-Json -AsHashtable
