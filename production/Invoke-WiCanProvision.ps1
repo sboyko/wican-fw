@@ -56,7 +56,9 @@
 .NOTES
     Семь проверок стенда подтверждает оператор. Обязательные команды MFC-утилиты и формат INI см. scheme.md.
     В каталоге Kit нужны только доверенные файлы. Подкаталог build_rel сохраняет пути ESP-IDF.
-    Формат INI соответствует scheme.md, UTF-8, без секций. Требуются 11 параметров.
+    INI в UTF-8: пары имя=значение или секции [SettingNN] с полями name, value, decimal.
+    Допускаются пропуски номеров. Помимо 11 обязательных параметров допустимы wic_name,
+    sta_ssid, sta_pass, ws_addr, ws_uin. Исходный INI передаётся MFC без преобразования.
     Подтверждение на стенде выполняется вводом OK после каждой фактической проверки.
     После сбоя не запускайте повторную запись. Сначала сверьте transitions.csv и состояние устройства.
     Коды выхода процесса pwsh -File: 0 — успех, 1 — ошибка, 2 — карантин.
@@ -282,26 +284,76 @@ function Test-SettingsFile {
         gps_sett = '9600_0_8_0'
         gps_init = '$PMTK220,1000$PMTK314,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0'
     }
+    # Типы и предельная длина в байтах без завершающего нуля из main/wican_settings.{c,h}.
+    $numeric = @('wic_hsi', 'ble_pass', 'ap_ch', 'ap_proto', 'ap_port', 'uart_baud')
+    $optional = @{ wic_name = 14; sta_ssid = 31; sta_pass = 63; ws_addr = 230; ws_uin = 16 }
+    $allowed = @($expected.Keys) + @('wic_pass', 'ble_pass', 'ap_pass') + @($optional.Keys)
     $values = @{}
+    $sections = [ordered]@{}
+    $section = $null
+    $number = 0
     foreach ($line in [IO.File]::ReadLines($Path)) {
+        $number++
         if ($line -match '^\s*([;#].*)?$') {
             continue
         }
-        if ($line -cnotmatch '^\s*(?:"([a-z_]+)"|([a-z_]+))\s*=\s*(?:"([^"]*)"|([^"\s]+))\s*$') {
-            throw 'Неверный синтаксис INI. Ожидается имя = значение.'
+        if ($line -match '^\s*\[(Setting[0-9]+)\]\s*$') {
+            $section = $Matches[1]
+            if ($values.Count -gt 0 -or $sections.Contains($section)) {
+                throw "INI, строка $number. Смешаны форматы или повтор секции."
+            }
+            $sections[$section] = @{}
+            continue
+        }
+        if ($null -ne $section) {
+            # Только первый знак равенства разделяет поле и значение. Не удаляем #, ; или $ внутри value.
+            if ($line -notmatch '^\s*(name|value|decimal)\s*=(.*)$') {
+                throw "INI, строка $number. В [$section] допустимы только name, value, decimal."
+            }
+            $field = $Matches[1]
+            if ($sections[$section].ContainsKey($field)) {
+                throw "INI, строка $number. Повтор поля $field в [$section]."
+            }
+            $sections[$section][$field] = $Matches[2].Trim()
+            continue
+        }
+        if ($line -cnotmatch '^\s*(?:"([a-z_]+)"|([a-z_]+))\s*=\s*(?:"([^"]*)"|([^"\s]*))\s*$') {
+            throw "INI, строка $number. Ожидается имя=значение или [SettingNN]."
         }
         $key = $Matches[1] ?? $Matches[2]
-        if ($values.ContainsKey($key)) {
-            throw 'Повтор ключа в INI.'
+        if ($key -cnotin $allowed -or $values.ContainsKey($key)) {
+            throw "INI, строка $number. Неизвестный или повторный параметр."
         }
         $values[$key] = $Matches[3] ?? $Matches[4]
+    }
+    foreach ($name in $sections.Keys) {
+        $record = $sections[$name]
+        foreach ($field in @('name', 'value', 'decimal')) {
+            if (-not $record.ContainsKey($field)) {
+                throw "INI, [$name]. Отсутствует поле $field."
+            }
+        }
+        $key = $record['name']
+        if ($key -cnotin $allowed -or $values.ContainsKey($key)) {
+            throw "INI, [$name]. Неизвестный или повторный параметр."
+        }
+        $decimal = if ($key -in $numeric) { 'true' } else { 'false' }
+        if ($record['decimal'] -ne $decimal) {
+            throw "INI, [$name]. Для $key ожидается decimal=$decimal."
+        }
+        $values[$key] = $record['value']
+    }
+    foreach ($key in $optional.Keys) {
+        if ($values.ContainsKey($key) -and $Utf8.GetByteCount($values[$key]) -gt $optional[$key]) {
+            throw "INI, превышена допустимая длина $key."
+        }
     }
     foreach ($key in $expected.Keys) {
         if ($values[$key] -cne $expected[$key]) {
             throw "INI не соответствует профилю, параметр $key."
         }
     }
-    if ($values.Count -ne 11 -or $values['wic_pass'] -notmatch '^[ -~]{6,16}$' -or
+    if ($values['wic_pass'] -notmatch '^[ -~]{6,16}$' -or
         $values['ble_pass'] -notmatch '^[0-9]{1,6}$' -or [int]$values['ble_pass'] -lt 1 -or
         $values['ap_pass'] -notmatch '^[0-9]{7,10}$' -or [long]$values['ap_pass'] -le 1000000 -or
         [long]$values['ap_pass'] -gt 4294967295) {
