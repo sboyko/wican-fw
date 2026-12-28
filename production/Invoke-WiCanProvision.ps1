@@ -45,7 +45,10 @@
 .PARAMETER Port
     Порт CH343, например COM7. Для проверок без устройства не нужен.
 .PARAMETER BaudRate
-    Скорость инструментов ESP. Скорость приложения устанавливает MFC-утилита.
+    Скорость write_flash. До него используем не более 115200 бод для совместимости с ROM.
+.PARAMETER ManualBoot
+    Для адаптера, вручную переведённого в BOOT. Отключает автоматический сброс перед командами
+    esptool и espefuse, сохраняя синхронизацию ROM. Не отключает проверку MAC и eFuse.
 .PARAMETER Journal
     Постоянный каталог журналов всех партий с ограниченным доступом. По умолчанию каталог скрипта.
     Для общего контроля MAC на нескольких станциях используйте один каталог с блокировкой файлов.
@@ -93,6 +96,9 @@ param (
     [Parameter(Mandatory, ParameterSetName = 'Program')]
     [ValidatePattern('^COM[1-9][0-9]*$')]
     [string]$Port,
+
+    [Parameter(ParameterSetName = 'Program')]
+    [switch]$ManualBoot,
 
     [ValidateRange(9600, 3000000)]
     [int]$BaudRate = 921600,
@@ -572,9 +578,16 @@ function Invoke-EspTool {
     )
 
     $module = if ($Efuse) { 'espefuse' } else { 'esptool' }
-    $prefix = @('-m', $module, '--chip', 'esp32c3', '-b', "$BaudRate", '-p', $Port)
+    # esptool 4.14 начинает синхронизацию на min(115200, baud), espefuse сразу использует baud.
+    # До последней команды сохраняем общую скорость даже без аппаратного сброса.
+    $speed = [Math]::Min(115200, $BaudRate)
+    if (-not $Efuse -and $Arguments[0] -eq 'write_flash') {
+        $speed = $BaudRate
+    }
+    $beforeMode = if ($ManualBoot) { 'no_reset' } else { 'default_reset' }
+    $prefix = @('-m', $module, '--chip', 'esp32c3', '-b', "$speed", '-p', $Port, '--before', $beforeMode)
     if (-not $Efuse) {
-        $prefix += @('--before', 'default_reset', '--after', 'no_reset')
+        $prefix += @('--after', 'no_reset')
     }
     Invoke-Tool -File $Python -Arguments ($prefix + $Arguments) -Directory $Directory -Seconds 600
 }
