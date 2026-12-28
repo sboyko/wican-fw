@@ -589,12 +589,29 @@ function Invoke-EspTool {
 function Get-EfuseState {
     [CmdletBinding()]
     [OutputType([hashtable])]
-    param ([string]$Suffix)
+    param (
+        [ValidateSet('before', 'after')]
+        [string]$Suffix
+    )
 
-    $path = Join-Path $RunFolder "$($Mac)_efuse_$Suffix.json"
-    $null = Invoke-EspTool -Efuse -Arguments @('summary', '--format', 'json', '--file', $path)
-    $null = Invoke-EspTool -Efuse -Arguments @('check_error')
-    $state = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json -AsHashtable
+    # Для промежуточных проверок нужен чистый JSON без служебного вывода espefuse.
+    $path = if ($Suffix) {
+        Join-Path $RunFolder "$($Mac)_efuse_$Suffix.json"
+    }
+    else {
+        [IO.Path]::GetTempFileName()
+    }
+    try {
+        $null = Invoke-EspTool -Efuse -Arguments @('summary', '--format', 'json', '--file', $path)
+        $null = Invoke-EspTool -Efuse -Arguments @('check_error')
+        $state = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json -AsHashtable
+    }
+    finally {
+        if (-not $Suffix) {
+            [IO.File]::Delete($path)
+        }
+    }
+
     if ($state.MAC.readable -ne $true -or $state.MAC.value -notmatch '^([0-9a-f:]{17})(?: \(OK\))?$' -or
         $Matches[1].Replace(':', '') -ne $Mac) {
         throw 'MAC из eFuse не соответствует flash_id.'
@@ -730,7 +747,7 @@ function Invoke-Provisioning {
     Set-StationStatus -Status STARTED
 
     # Не стирать другой адаптер, если кабель переключили во время подтверждения.
-    $confirmed = Get-EfuseState -Suffix confirmed
+    $confirmed = Get-EfuseState
     Test-EfuseState -State $confirmed
     $script:Stage = 'Erase'
     $script:Failure = 'FAIL'
@@ -739,7 +756,7 @@ function Invoke-Provisioning {
     $script:Failure = 'QUARANTINE'
     $script:Stage = 'BurnKey'
     # Повторно привязываем проверку к устройству после ожидания оператора.
-    $current = Get-EfuseState -Suffix preburn
+    $current = Get-EfuseState
     Test-EfuseState -State $current
     foreach ($index in 3..5) {
         $Provision["HMAC$index"] = 'UNKNOWN'
