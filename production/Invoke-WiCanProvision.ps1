@@ -7,6 +7,7 @@
     Запускать в окружении ESP-IDF 5.5.5. По умолчанию проверяет только комплект.
     Имя приложения и версии FW/HW берутся из PROJECT_PREF и PROJECT_VER в корневом CMakeLists.txt.
     Сборка, подписание и утверждение эталонов выполняются отдельно.
+    Для записи вручную переведите адаптер в BOOT. Автосброс через DTR/RTS не используется.
     Для записи нужен единственный подключённый адаптер. MfcGuardant должна выбирать его сама.
     Утилита реализует -ping_stc <секунды> с одним открытием порта, без сброса, с повторами
     в новых сессиях. -verify_settings сверяет все записи INI, -read_debug получает пароль
@@ -46,9 +47,6 @@
     Порт CH343, например COM7. Для проверок без устройства не нужен.
 .PARAMETER BaudRate
     Скорость write_flash. До него используем не более 115200 бод для совместимости с ROM.
-.PARAMETER ManualBoot
-    Для адаптера, вручную переведённого в BOOT. Отключает автоматический сброс перед командами
-    esptool и espefuse, сохраняя синхронизацию ROM. Не отключает проверку MAC и eFuse.
 .PARAMETER Journal
     Постоянный каталог журналов всех партий с ограниченным доступом. По умолчанию каталог скрипта.
     Для общего контроля MAC на нескольких станциях используйте один каталог с блокировкой файлов.
@@ -96,9 +94,6 @@ param (
     [Parameter(Mandatory, ParameterSetName = 'Program')]
     [ValidatePattern('^COM[1-9][0-9]*$')]
     [string]$Port,
-
-    [Parameter(ParameterSetName = 'Program')]
-    [switch]$ManualBoot,
 
     [ValidateRange(9600, 3000000)]
     [int]$BaudRate = 921600,
@@ -584,8 +579,7 @@ function Invoke-EspTool {
     if (-not $Efuse -and $Arguments[0] -eq 'write_flash') {
         $speed = $BaudRate
     }
-    $beforeMode = if ($ManualBoot) { 'no_reset' } else { 'default_reset' }
-    $prefix = @('-m', $module, '--chip', 'esp32c3', '-b', "$speed", '-p', $Port, '--before', $beforeMode)
+    $prefix = @('-m', $module, '--chip', 'esp32c3', '-b', "$speed", '-p', $Port, '--before', 'no_reset')
     if (-not $Efuse) {
         $prefix += @('--after', 'no_reset')
     }
@@ -913,7 +907,7 @@ try {
     $journalReady = $true
     Write-Host "Комплект $KeySetId проверен. Журналы доступны."
     if ($Program) {
-        $null = Read-Host "Подключите один новый адаптер в режиме BOOT к $Port. Нажмите Enter"
+        $null = Read-Host "Подключите один новый адаптер к $Port и вручную переведите его в BOOT. Нажмите Enter"
         Invoke-Provisioning
         Invoke-Verification
     }
