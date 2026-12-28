@@ -22,6 +22,8 @@
     - Диагностика перезагрузки.
     - Все четыре CSV-журнала и дополнительный журнал переходов состояний.
     - Обработка FAIL и QUARANTINE.
+    Команды и исходный вывод при сбое направляются в stderr, отдельно от JSON и CSV.
+    Вывод утилит может содержать конфиденциальные данные. Защищайте записи консоли.
     Перед необратимыми операциями скрипт запросит подтверждение прочитанного MAC.
 .PARAMETER Kit
     Каталог с build_rel, primary.pem, backup.pem (открытые ключи), hmac4.bin, hmac5.bin,
@@ -178,7 +180,8 @@ function Invoke-Tool {
         [string[]]$Arguments,
         [int]$Seconds = 120,
         [string]$Directory = $Kit,
-        [string]$CheckName
+        [string]$CheckName,
+        [switch]$RequireOk
     )
 
     # Не передаём аргументы командной оболочке и не выводим дампы утилит в журнал ошибок.
@@ -194,28 +197,58 @@ function Invoke-Tool {
         $null = $start.Environment.Remove('PYTHONSAFEPATH')
     }
     $operation = if ($CheckName) { $CheckName } else { $Stage }
+    if ($File -eq $Python) {
+        $start.Environment['PYTHONIOENCODING'] = 'utf-8'
+        $start.Environment['PYTHONUNBUFFERED'] = '1'
+        $start.StandardOutputEncoding = $Utf8
+        $start.StandardErrorEncoding = $Utf8
+    }
     $start.RedirectStandardOutput = $true
     $start.RedirectStandardError = $true
     foreach ($item in $Arguments) {
         $start.ArgumentList.Add($item)
     }
+    # Форматируем только копию для консоли. Процесс получает исходный ArgumentList.
+    $command = foreach ($part in (@($File) + $Arguments)) {
+        if ($part -cmatch '^[a-zA-Z0-9_./:\\-]+$') {
+            $part
+        } else {
+            "'" + $part.Replace("'", "''") + "'"
+        }
+    }
+    [Console]::Error.WriteLine("[$Stage] $Directory> & $($command -join ' ')")
     try {
         $null = $process.Start()
         $output = $process.StandardOutput.ReadToEndAsync()
         $errors = $process.StandardError.ReadToEndAsync()
-        if (-not $process.WaitForExit($Seconds * 1000)) {
+        $timedOut = -not $process.WaitForExit($Seconds * 1000)
+        if ($timedOut) {
             $process.Kill($true)
             $process.WaitForExit()
             $script:Code = 'TIMEOUT'
-            throw "Истекло время выполнения на этапе $operation."
         }
         $stdout = $output.GetAwaiter().GetResult()
         $stderr = $errors.GetAwaiter().GetResult()
-        if ($process.ExitCode -ne 0) {
+        $missingOk = $RequireOk -and $stdout -cnotmatch '(?:^|[\r\n])\s*OK\s*\z'
+        if ($timedOut -or $process.ExitCode -ne 0 -or $missingOk) {
+            # esptool может печатать причину ошибки в stdout. В CSV оставляем только краткое описание.
+            if ($stdout.Length -gt 0) {
+                [Console]::Error.WriteLine('--- stdout ---')
+                [Console]::Error.WriteLine($stdout)
+            }
+            if ($stderr.Length -gt 0) {
+                [Console]::Error.WriteLine('--- stderr ---')
+                [Console]::Error.WriteLine($stderr)
+            }
+            if ($timedOut) {
+                throw "Истекло время выполнения на этапе $operation."
+            }
+            if ($process.ExitCode -eq 0) {
+                throw "Нет завершающей строки OK на этапе $Stage."
+            }
             $script:Code = [string]$process.ExitCode
             $message = "$operation, код $Code."
             if ($CheckName) {
-                # Выводим только известные причины. Не копируем произвольный вывод процесса в журнал.
                 $diagnostic = "$stderr`n$stdout"
                 if ($diagnostic -match "No module named '?([a-zA-Z0-9_.]+)") {
                     $message += " Не найден модуль $($Matches[1])."
@@ -728,11 +761,8 @@ function Invoke-Admin {
     [OutputType([string])]
     param ([string[]]$Arguments, [string]$Label, [int]$Seconds = 120)
 
-    $reply = Invoke-Tool -File $Admin -Arguments $Arguments -Seconds $Seconds
+    $reply = Invoke-Tool -File $Admin -Arguments $Arguments -Seconds $Seconds -RequireOk
     $lines = @($reply -split '[\r\n]+' | Where-Object { $_.Trim().Length -gt 0 })
-    if ($lines.Count -eq 0 -or $lines[-1].Trim() -cne 'OK') {
-        throw "Нет завершающей строки OK на этапе $Stage."
-    }
     if ($Label) {
         # Исключаем возможный вывод значений INI. Сохраняем проверенный ответ и диагностику.
         $safe = foreach ($line in $lines) {
