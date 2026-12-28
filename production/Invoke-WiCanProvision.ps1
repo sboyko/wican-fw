@@ -2,9 +2,10 @@
 
 <#
 .SYNOPSIS
-    Проверяет утверждённый комплект WiCAN 3.11 / HW 1.50 и готовит один ESP32-C3.
+    Проверяет утверждённый комплект WiCAN и готовит один ESP32-C3.
 .DESCRIPTION
     Запускать в окружении ESP-IDF 5.5.5. По умолчанию проверяет только комплект.
+    Имя приложения и версии FW/HW берутся из PROJECT_PREF и PROJECT_VER в корневом CMakeLists.txt.
     Сборка, подписание и утверждение эталонов выполняются отдельно.
     Для записи нужен единственный подключённый адаптер. MfcGuardant должна выбирать его сама.
     Утилита реализует -ping_stc <секунды> с одним открытием порта, без сброса, с повторами
@@ -107,12 +108,10 @@ $script:Phase = 'provision'
 $script:Failure = 'FAIL'
 $script:RunId = [guid]::NewGuid().ToString('N')
 $Utf8 = [Text.UTF8Encoding]::new($false)
-$BuildName = 'wican-fw-usb_v311_hv150.bin'
 $Images = [ordered]@{
     'bootloader/bootloader.bin' = 0
     'partition_table/partition-table.bin' = 0xC000
     'ota_data_initial.bin' = 0xD000
-    $BuildName = 0x20000
 }
 $Tests = [ordered]@{
     UART = 'UART 921600, обмен командами'
@@ -136,6 +135,39 @@ $Headers = [ordered]@{
     provision_error = $ErrorFields
     verification_error = $ErrorFields
     transitions = 'Date,Time,MAC,RunID,Phase,Stage,Status'
+}
+
+function Get-ProjectBuild {
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param ()
+
+    # Читаем только литеральные set(...) из корневого CMakeLists.txt без запуска сборки.
+    $path = Join-Path (Split-Path -Parent $PSScriptRoot) 'CMakeLists.txt'
+    $fields = @{}
+    foreach ($line in [IO.File]::ReadLines($path)) {
+        if ($line -cnotmatch '^\s*(?i:set)\s*\(\s*(PROJECT_PREF|PROJECT_VER)\b(.*)$') {
+            continue
+        }
+        $name = $Matches[1]
+        $tail = $Matches[2]
+        if ($fields.ContainsKey($name) -or $tail -cnotmatch '^\s+("?)([a-zA-Z0-9_.-]+)\1\s*\)\s*(?:#.*)?$') {
+            throw "CMakeLists.txt: требуется одно однозначное определение $name."
+        }
+        $fields[$name] = $Matches[2]
+    }
+    if (-not $fields.ContainsKey('PROJECT_PREF')) {
+        throw 'CMakeLists.txt: не задан PROJECT_PREF.'
+    }
+    if ($fields['PROJECT_VER'] -cnotmatch '^v([0-9]{3})_hv([0-9]{3})$') {
+        throw 'CMakeLists.txt: ожидается PROJECT_VER формата vNNN_hvNNN.'
+    }
+
+    [pscustomobject]@{
+        FileName = '{0}_{1}.bin' -f $fields.PROJECT_PREF, $fields.PROJECT_VER
+        FW = $Matches[1]
+        HW = $Matches[2]
+    }
 }
 
 function Invoke-Tool {
@@ -719,7 +751,9 @@ function Test-DeviceInfo {
     param ([string]$Reply)
 
     $lines = @($Reply -split '[\r\n]+' | Where-Object { $_ -cmatch 'WiC_\(' })
-    $pattern = 'WiC_\(fv:3\.11,hv:1\.50\{sec\.1\},mf:\d+,mm:\d+,a:([0-9a-fA-F]{12})(?:,w:[^)]*)?\)'
+    $versions = 'fv:{0},hv:{1}' -f $Provision.FW.Insert(1, '.'), $Provision.HW.Insert(1, '.')
+    $pattern = 'WiC_\(' + [regex]::Escape($versions) +
+        '\{sec\.1\},mf:\d+,mm:\d+,a:([0-9a-fA-F]{12})(?:,w:[^)]*)?\)'
     if ($lines.Count -ne 1 -or $lines[0] -cnotmatch $pattern -or $Matches[1] -ne $Mac) {
         throw 'Не совпадает MAC, FW, HW или строка защиты WiC_.'
     }
@@ -792,8 +826,8 @@ function Invoke-Verification {
 $Provision = [ordered]@{
     ChipRevision = ''
     OptionalUniqueID = ''
-    FW = '311'
-    HW = '150'
+    FW = ''
+    HW = ''
     KeySetID = $KeySetId
     HMAC3 = 'SKIP'
     HMAC4 = 'SKIP'
@@ -811,6 +845,11 @@ $lock = $null
 $journalReady = $false
 $exitCode = 0
 try {
+    $projectBuild = Get-ProjectBuild
+    $BuildName = $projectBuild.FileName
+    $Images[$BuildName] = 0x20000
+    $Provision.FW = $projectBuild.FW
+    $Provision.HW = $projectBuild.HW
     $Kit = (Get-Item -LiteralPath $Kit).FullName
     $Build = Join-Path $Kit 'build_rel'
     $Admin = Join-Path $Kit 'MfcGuardant.exe'
