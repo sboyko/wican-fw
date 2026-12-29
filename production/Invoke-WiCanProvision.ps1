@@ -17,7 +17,8 @@
     Реализовано:
     - Проверка ESP-IDF, esptool, SHA-256, подписей RSA, flash_args и INI.
     - Проверка исходного состояния eFuse и уникальности MAC.
-    - Стирание Flash, генерация индивидуального HMAC и запись KEY3–KEY5.
+    - Стирание Flash и запись KEY3–KEY5 только для пустого комплекта блоков.
+    - Для трёх защищённых HMAC_UP пропуск записи с предупреждением и отметкой REUSED.
     - Проверка записанных eFuse и прошивка release-билда.
     - Первый запуск, проверка защиты, инициализация и проверка настроек.
     - Диагностика перезагрузки.
@@ -621,7 +622,11 @@ function Get-EfuseState {
 
 function Test-EfuseState {
     [CmdletBinding()]
-    param ([hashtable]$State, [hashtable]$Before)
+    param (
+        [hashtable]$State,
+        [hashtable]$Before,
+        [switch]$ReuseKeys
+    )
 
     $required = @(
         'SECURE_BOOT_EN', 'SPI_BOOT_CRYPT_CNT', 'DIS_DOWNLOAD_MODE', 'ENABLE_SECURITY_DOWNLOAD',
@@ -644,14 +649,17 @@ function Test-EfuseState {
         }
     }
     $rd = [Convert]::ToInt32($State.RD_DIS.raw_value, 16)
-    $expected = if ($Before) { [Convert]::ToInt32($Before.RD_DIS.raw_value, 16) -bor 0x38 } else { 0 }
-    if (($Before -and $rd -ne $expected) -or (-not $Before -and ($rd -band 0x3F) -ne 0)) {
+    # Биты 0..2 должны оставаться свободными, 3..5 допускаются только вместе.
+    $keysLocked = $ReuseKeys -or ($null -ne $Before)
+    $expected = if ($keysLocked) { 0x38 } else { 0 }
+    if (($rd -band 0x3F) -ne $expected -or
+        ($Before -and $rd -ne ([Convert]::ToInt32($Before.RD_DIS.raw_value, 16) -bor 0x38))) {
         throw 'Неверное состояние RD_DIS.'
     }
     foreach ($index in 0..5) {
         $block = $State["BLOCK_KEY$index"]
         $purpose = $State["KEY_PURPOSE_$index"]
-        $locked = $null -ne $Before -and $index -ge 3
+        $locked = $keysLocked -and $index -ge 3
         $usage = if ($locked) { 'HMAC_UP' } else { 'USER' }
         if ($block.readable -isnot [bool] -or $block.writeable -isnot [bool] -or
             $purpose.writeable -isnot [bool] -or $purpose.readable -isnot [bool] -or
@@ -736,11 +744,18 @@ function Invoke-Provisioning {
     }
     $script:Stage = 'Before'
     $before = Get-EfuseState -Suffix before
-    Test-EfuseState -State $before
+    # Зафиксировать профиль до подтверждения. Все три блока проверяются при каждом чтении.
+    $reuseKeys = $before.KEY_PURPOSE_3.value -ceq 'HMAC_UP'
+    Test-EfuseState -State $before -ReuseKeys:$reuseKeys
     if ($before.Contains('OPTIONAL_UNIQUE_ID')) {
         $Provision.OptionalUniqueID = $before.OPTIONAL_UNIQUE_ID.raw_value
     }
-    $answer = Read-Host "ESP32-C3 $Mac. Для стирания flash и необратимой записи eFuse введите OK"
+    if ($reuseKeys) {
+        Write-Warning "$Mac BLOCK_KEY3, BLOCK_KEY4 и BLOCK_KEY5 уже защищены (HMAC_UP). Запись пропущена. Значения ключей не проверены."
+        $answer = Read-Host "ESP32-C3 $Mac. Для стирания flash с сохранением существующих ключей введите OK"
+    } else {
+        $answer = Read-Host "ESP32-C3 $Mac. Для стирания flash и необратимой записи eFuse введите OK"
+    }
     if ($answer -cne 'OK') {
         throw 'Оператор не подтвердил операцию.'
     }
@@ -748,28 +763,33 @@ function Invoke-Provisioning {
 
     # Не стирать другой адаптер, если кабель переключили во время подтверждения.
     $confirmed = Get-EfuseState
-    Test-EfuseState -State $confirmed
+    Test-EfuseState -State $confirmed -ReuseKeys:$reuseKeys
     $script:Stage = 'Erase'
     $script:Failure = 'FAIL'
     $null = Invoke-EspTool -Arguments @('erase_flash')
-    Set-StationStatus -Status EFUSE_PENDING
     $script:Failure = 'QUARANTINE'
-    $script:Stage = 'BurnKey'
-    # Повторно привязываем проверку к устройству после ожидания оператора.
-    $current = Get-EfuseState
-    Test-EfuseState -State $current
-    foreach ($index in 3..5) {
-        $Provision["HMAC$index"] = 'UNKNOWN'
+    if (-not $reuseKeys) {
+        Set-StationStatus -Status EFUSE_PENDING
+        $script:Stage = 'BurnKey'
+        $current = Get-EfuseState
+        Test-EfuseState -State $current
+        foreach ($index in 3..5) {
+            $Provision["HMAC$index"] = 'UNKNOWN'
+        }
+        Write-DeviceKeys
     }
-    Write-DeviceKeys
 
     $script:Stage = 'After'
     $after = Get-EfuseState -Suffix after
     Test-EfuseState -State $after -Before $before
     foreach ($index in 3..5) {
-        $Provision["HMAC$index"] = 'OK'
+        $Provision["HMAC$index"] = if ($reuseKeys) { 'REUSED' } else { 'OK' }
     }
-    Set-StationStatus -Status EFUSE_OK
+    if ($reuseKeys) {
+        Set-StationStatus -Status EFUSE_REUSED
+    } else {
+        Set-StationStatus -Status EFUSE_OK
+    }
 
     $script:Stage = 'WriteFlash'
     $Provision.FlashWrite = 'FAIL'
@@ -924,7 +944,7 @@ try {
     $journalReady = $true
     Write-Host "Комплект $KeySetId проверен. Журналы доступны."
     if ($Program) {
-        $null = Read-Host "Подключите один новый адаптер к $Port и вручную переведите его в BOOT. Нажмите Enter"
+        $null = Read-Host "Подключите один адаптер к $Port и вручную переведите его в BOOT. Нажмите Enter"
         Invoke-Provisioning
         Invoke-Verification
     }
