@@ -615,7 +615,7 @@ static void ping_pong_task(void *pvParameters)
 
 	while(true)
 	{
-		const int STEP_DELAY_MS = getHostTxQueue() ? 8 : 20; // so ANIMATION_TIME_MS is TOTAL_STEPS*20 = 1600 ms
+		const int STEP_DELAY_MS = getHostTxQueue() ? 6 : 22; // so ANIMATION_TIME_MS is TOTAL_STEPS*22 = 1760 ms
 		vTaskDelayUntil(&prevWakeup, pdMS_TO_TICKS(STEP_DELAY_MS));
 
 		ledc_set_duty(LEDC_MODE, LEDC_CHANNEL, calculate_log_duty(step));

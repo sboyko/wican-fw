@@ -1003,7 +1003,6 @@ static void elm327_request_wait_answer(uint16_t req_expected_rsp, twai_message_t
 	twai_message_t rx_frame;
 	if (req_expected_rsp != 0) {
 		while( xQueueReceive(can_rx_queue, &rx_frame, 0) ) {
-			notify_recv_status();
 			// cleanup before new send request
 			ESP_LOGW(TAG, "skip before send %08X", (unsigned int)rx_frame.identifier&TWAI_EXTD_ID_MASK);
 		}
@@ -1050,7 +1049,6 @@ static void elm327_request_wait_answer(uint16_t req_expected_rsp, twai_message_t
 		const int64_t txtime_local = esp_timer_get_time();
 
 		if (xQueueReceive(can_rx_queue, &rx_frame, 5)) {
-			notify_recv_status();
 			totalMs += elapsedTimeMs(txtime_local);
 
 			//reset timeout after response is received
@@ -1280,7 +1278,6 @@ static void elm327_kline_send(const char *cmd, const size_t cmd_len, QueueHandle
 		const int64_t txtime_local = esp_timer_get_time();
 
 		if (xQueueReceive(*kline_rx_queue, &xsend_buffer, 5)) {
-			notify_recv_status();
 			totalMs += elapsedTimeMs(txtime_local);
 
 			const int data_offset = echo_length;
@@ -1305,6 +1302,10 @@ static void elm327_kline_send(const char *cmd, const size_t cmd_len, QueueHandle
 					strcpy(rsp, "kwf"); // first packet
 					offset = START_OFFSET;
 				}
+			}
+
+			if (xsend_buffer.usLen > 0) { // don't count echo as reply
+				notify_recv_status();
 			}
 
 			for (int i = 0; i < xsend_buffer.usLen; ++i) {
@@ -1472,9 +1473,8 @@ static void elm327_comm_send(const char *cmd, const size_t cmd_len, QueueHandle_
 		}
 
 		if (xQueueReceive(*kline_rx_queue, &xsend_buffer, pdMS_TO_TICKS(timeoutMs))) {
-			notify_recv_status();
-
 			const int data_offset = echo_length;
+
 			if (echo_length > 0) { // check echo bytes
 				const int echo_offset = (kwp_bytes_count - echo_length);
 				for (int i = 0, in = MIN(echo_length, xsend_buffer.usLen); i < in; ++i) {
@@ -1500,6 +1500,9 @@ static void elm327_comm_send(const char *cmd, const size_t cmd_len, QueueHandle_
 				}
 			}
 
+			if (xsend_buffer.usLen > 0) { // don't count echo as reply
+				notify_recv_status();
+			}
 			recvCount += xsend_buffer.usLen;
 
 			for (int i = 0; i < xsend_buffer.usLen; ++i) {
@@ -1625,7 +1628,6 @@ static void elm327_comm_send_async(const char *cmd, const size_t cmd_len, QueueH
 		const int64_t txtime_local = esp_timer_get_time();
 
 		if (xQueueReceive(*kline_rx_queue, &xsend_buffer, 5)) {
-			notify_recv_status();
 			totalMs += elapsedTimeMs(txtime_local);
 
 			const int data_offset = echo_length;
@@ -1647,6 +1649,10 @@ static void elm327_comm_send_async(const char *cmd, const size_t cmd_len, QueueH
 					xsend_buffer.usLen -= echo_length;
 					echo_length = 0;
 				}
+			}
+
+			if (xsend_buffer.usLen > 0) { // don't count echo as reply
+				notify_recv_status();
 			}
 
 			for (int i = 0; i < xsend_buffer.usLen; ++i) {
@@ -2056,6 +2062,8 @@ int8_t elm327_process_can_frame(const uint8_t *buf, const size_t buf_size, twai_
 
 	// Let elm327 decide which messages to process
 	if (isElmFrame) {
+		notify_recv_status();
+
 		if( elm327_can_log != NULL) {
 			elm327_can_log(frame, ELM327_CAN_RX);
 		}
@@ -2067,6 +2075,8 @@ int8_t elm327_process_can_frame(const uint8_t *buf, const size_t buf_size, twai_
 		}
 	}
 	else if (elm327_config.monitor_all) {
+		notify_recv_status();
+
 		printFame = true;
 	}
 
